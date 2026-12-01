@@ -208,9 +208,9 @@ impl RiskManager {
                 ));
 
                 self.losses = 0;
-            } else {
-                self.losses = 0;
             }
+        } else {
+            self.losses = 0;
         }
     }
 
@@ -389,5 +389,46 @@ mod tests {
         // 평가금이 회복되어도 거래 중단 상태는 유지되어야 함
         risk.on_new_bar(180, 10000.0);
         assert!(risk.halted());
+    }
+
+    #[test]
+    fn risk_consecutive_losses_pause() {
+        use crate::clock::make_time;
+
+        let cfg = RiskConfig {
+            max_consecutive_losses: 3,
+            pause_minutes_after_losses: 60,
+            ..Default::default()
+        };
+
+        let mut rm = RiskManager::default();
+        rm.configure(&cfg, 10000.0);
+
+        let t = make_time(2024, 1, 2, 10, 0, 0);
+
+        rm.on_new_bar(t, 10000.0);
+
+        rm.record_close(-5.0, t);
+        rm.record_close(-5.0, t);
+
+        let mut why = String::new();
+
+        assert!(rm.can_open(t, 10000.0, &mut why));
+
+        rm.record_close(-5.0, t);
+
+        assert_eq!(rm.paused_until(), t + 60 * MINUTE);
+
+        assert!(!rm.can_open(t + 30 * MINUTE, 10000.0, &mut why,));
+
+        assert_eq!(why, "loss streak pause");
+
+        assert!(rm.can_open(t + 61 * MINUTE, 10000.0, &mut why,));
+
+        rm.record_close(-5.0, t);
+        rm.record_close(5.0, t);
+        rm.record_close(-5.0, t);
+
+        assert_eq!(rm.consecutive_losses(), 1);
     }
 }

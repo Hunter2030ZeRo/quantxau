@@ -124,7 +124,7 @@ impl Journal {
 
         Self::append(
             &self.sig_file,
-            "bar_server,bar_utc,direction,close,atr,value,blocked_by_action",
+            "bar_server,bar_utc,direction,close,atr,value,blocked_by,action",
             &line,
         );
     }

@@ -132,7 +132,7 @@ pub fn format_time(t: Time, seconds: bool) -> String {
         )
     } else {
         format!(
-            "{:04}.{:02}.{:02} {:02}.{:02}",
+            "{:04}.{:02}.{:02} {:02}:{:02}",
             c.year, c.month, c.day, c.hour, c.minute
         )
     }
@@ -281,7 +281,7 @@ impl Clock {
         }
 
         if Self::us_dst(srv - 3 * HOUR) {
-            10000
+            10800
         } else {
             7200
         }
@@ -314,5 +314,28 @@ impl Clock {
             if self.tester { "yes" } else { "no" },
             f64::from(self.offset_for_server(now_srv)) / 3600.0,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::clock::{Clock, make_time};
+    use crate::types::UtcMode;
+
+    #[test]
+    fn ny_close_offsets() {
+        let mut clock = Clock::default();
+        clock.configure(UtcMode::NyClose, 2.0, true);
+
+        let winter = make_time(2024, 1, 1, 10, 0, 0);
+        let summer = make_time(2024, 3, 11, 1, 0, 0);
+
+        assert_eq!(clock.offset_for_server(winter), 7200);
+        assert_eq!(clock.offset_for_server(summer), 10800);
+
+        assert_eq!(
+            clock.server_to_utc(summer),
+            make_time(2024, 3, 10, 22, 0, 0)
+        );
     }
 }
