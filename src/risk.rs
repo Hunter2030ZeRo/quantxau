@@ -126,6 +126,16 @@ impl RiskManager {
             self.peak = eq;
         }
 
+        if self.cfg.max_drawdown_percent > 0.0
+            && self.peak > 0.0
+            && eq <= self.peak * (1.0 - self.cfg.max_drawdown_percent / 100.0)
+        {
+            self.halt(&format!(
+                "drawdown from peak {:.2} exceeds {:.1}%",
+                self.peak, self.cfg.max_drawdown_percent,
+            ));
+        }
+
         if self.cfg.equity_floor > 0.0 && eq <= self.cfg.equity_floor {
             self.halt(&format!(
                 "equity {:.2} at or below floor {:.2}",
@@ -351,5 +361,33 @@ mod tests {
         assert_eq!(RiskManager::round_down(&s, 0.30000000001), 0.3);
         assert_eq!(RiskManager::round_down(&s, 0.2999999), 0.29);
         assert_eq!(RiskManager::round_down(&s, 0.009), 0.0);
+    }
+
+    #[test]
+    fn max_drawdown_halts_trading() {
+        let cfg = RiskConfig::default();
+
+        assert_eq!(cfg.max_drawdown_percent, 50.0);
+
+        let mut risk = RiskManager::default();
+
+        risk.configure(&cfg, 10000.0);
+
+        risk.on_new_bar(0, 10000.0);
+        assert!(!risk.halted());
+
+        risk.on_new_bar(60, 5001.0);
+        assert!(!risk.halted());
+
+        risk.on_new_bar(120, 4999.0);
+        assert!(risk.halted());
+
+        let mut why = String::new();
+
+        assert!(!risk.can_open(120, 4999.0, &mut why));
+
+        // 평가금이 회복되어도 거래 중단 상태는 유지되어야 함
+        risk.on_new_bar(180, 10000.0);
+        assert!(risk.halted());
     }
 }
