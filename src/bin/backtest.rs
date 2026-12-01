@@ -1,0 +1,481 @@
+use std::env;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::process::ExitCode;
+use std::str::FromStr;
+
+use quantxau::broker::{Broker, MarginMode};
+use quantxau::clock::{DAY, format_time, parse_time};
+use quantxau::config::{Config, apply_config_kv, dump_config, load_config_file};
+use quantxau::data::{LoadReport, load_bars_csv, synthetic_bars};
+use quantxau::log::{LogLevel, log_error, log_info, log_warn, set_log_level, set_log_prefix};
+use quantxau::sim_broker::{SimBroker, SimConfig};
+use quantxau::strategy::XauScalp;
+use quantxau::types::Time;
+
+struct Args {
+    data_path: Option<String>,
+    config_path: Option<String>,
+    equity_csv: Option<String>,
+    symbol: String,
+    sets: Vec<String>,
+
+    synthetic_days: i32,
+    seed: u64,
+
+    balance: f64,
+    account_leverage: f64,
+    spread_points: i32,
+    stops_level: i32,
+
+    sim_commission: f64,
+    sim_slippage: f64,
+    sim_stop_slippage: f64,
+
+    netting: bool,
+    from: Option<Time>,
+    to: Option<Time>,
+    log_level: LogLevel,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            data_path: None,
+            config_path: None,
+            equity_csv: None,
+            symbol: String::from("XAUUSD"),
+            sets: Vec::new(),
+
+            synthetic_days: 0,
+            seed: 42,
+
+            balance: 10000.0,
+            account_leverage: 100.0,
+            spread_points: 25,
+            stops_level: 0,
+
+            sim_commission: -1.0,
+            sim_slippage: -1.0,
+            sim_stop_slippage: -1.0,
+
+            netting: false,
+            from: None,
+            to: None,
+            log_level: LogLevel::Info,
+        }
+    }
+}
+
+fn usage() {
+    println!(concat!(
+        "usage: backtest (--data FILE.csv | --synthetic DAYS) [options]\n",
+        "  --config FILE\n",
+        "  --set KEY=VALUE\n",
+        "  --from YYYY.MM.DD\n",
+        "  --to YYYY.MM.DD\n",
+        "  --symbol NAME\n",
+        "  --balance N\n",
+        "  --account-leverage N\n",
+        "  --spread-points N\n",
+        "  --sim-commission N\n",
+        "  --sim-slippage USD\n",
+        "  --sim-stop-slip USD\n",
+        "  --stops-level PTS\n",
+        "  --netting\n",
+        "  --seed N\n",
+        "  --equity-csv FILE\n",
+        "  --log debug|info|warn|error|off"
+    ));
+}
+
+fn parse_num<T: FromStr>(key: &str, value: &str) -> Result<T, String> {
+    value
+        .parse::<T>()
+        .map_err(|_| format!("bad number for {}", key))
+}
+
+fn parse_double(key: &str, value: &str) -> Result<f64, String> {
+    let n = parse_num::<f64>(key, value)?;
+
+    if !n.is_finite() {
+        return Err(format!("bad number for {}", key));
+    }
+
+    Ok(n)
+}
+
+fn parse_args() -> Result<Option<Args>, String> {
+    let mut result = Args::default();
+    let mut args = env::args().skip(1);
+
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("missing value for {}", arg))
+        };
+
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(None),
+
+            "--data" => {
+                result.data_path = Some(value()?);
+            }
+            "--config" => {
+                result.config_path = Some(value()?);
+            }
+            "--equity-csv" => {
+                result.equity_csv = Some(value()?);
+            }
+            "--symbol" => {
+                result.symbol = value()?;
+            }
+            "--set" => {
+                result.sets.push(value()?);
+            }
+            "--synthetic" => {
+                result.synthetic_days = parse_num(&arg, &value()?)?;
+            }
+            "--seed" => {
+                result.seed = parse_num(&arg, &value()?)?;
+            }
+            "--balance" => {
+                result.balance = parse_double(&arg, &value()?)?;
+            }
+            "--account-leverage" => {
+                result.account_leverage = parse_double(&arg, &value()?)?;
+            }
+            "--spread-points" => {
+                result.spread_points = parse_num(&arg, &value()?)?;
+            }
+            "--stops-level" => {
+                result.stops_level = parse_num(&arg, &value()?)?;
+            }
+            "--sim-commission" => {
+                result.sim_commission = parse_double(&arg, &value()?)?;
+            }
+            "--sim-slippage" => {
+                result.sim_slippage = parse_double(&arg, &value()?)?;
+            }
+            "--sim-stop-slip" => {
+                result.sim_stop_slippage = parse_double(&arg, &value()?)?;
+            }
+            "--netting" => {
+                result.netting = true;
+            }
+            "--from" | "--to" => {
+                let time = parse_time(&value()?).ok_or_else(|| format!("bad date for {}", arg))?;
+
+                if arg == "--from" {
+                    result.from = Some(time);
+                } else {
+                    result.to = Some(time);
+                }
+            }
+            "--log" => {
+                result.log_level = match value()?.as_str() {
+                    "debug" => LogLevel::Debug,
+                    "info" => LogLevel::Info,
+                    "warn" => LogLevel::Warn,
+                    "error" => LogLevel::Error,
+                    "off" => LogLevel::Off,
+                    _ => return Err("invalid log level".into()),
+                };
+            }
+            _ => {
+                return Err(format!("unknown option {}", arg));
+            }
+        }
+    }
+
+    if result.data_path.is_some() == (result.synthetic_days > 0) {
+        return Err("specify either --data or --synthetic".into());
+    }
+
+    if result.balance <= 0.0
+        || result.account_leverage <= 0.0
+        || result.spread_points < 0
+        || result.stops_level < 0
+        || result.synthetic_days < 0
+    {
+        return Err("invalid account or simulation parameters".into());
+    }
+
+    Ok(Some(result))
+}
+
+fn run(args: Args) -> Result<(), (u8, String)> {
+    set_log_level(args.log_level);
+
+    let mut cfg = Config::default();
+
+    if let Some(path) = &args.config_path {
+        load_config_file(path, &mut cfg).map_err(|e| (2, e))?;
+    }
+
+    for kv in &args.sets {
+        let (key, value) = kv
+            .split_once('=')
+            .ok_or_else(|| (2, format!("--set {}: expected KEY=VALUE", kv)))?;
+
+        apply_config_kv(key, value, &mut cfg).map_err(|e| (2, format!("--set {}: {}", kv, e)))?;
+    }
+
+    let mut bars = if args.synthetic_days > 0 {
+        let bars = synthetic_bars(args.synthetic_days, args.seed, 2000.0);
+
+        log_info(format_args!(
+            "synthetic data: {} bars ({} days, seed {}) \
+             - smoke test only",
+            bars.len(),
+            args.synthetic_days,
+            args.seed,
+        ));
+
+        bars
+    } else {
+        let path = args
+            .data_path
+            .as_deref()
+            .ok_or_else(|| (2, "missing data path".into()))?;
+
+        let mut bars = Vec::new();
+        let mut rep = LoadReport::default();
+
+        if !load_bars_csv(path, &mut bars, &mut rep) {
+            return Err((1, format!("no bars loaded: {}", rep.first_error)));
+        }
+
+        log_info(format_args!(
+            "loaded {} bars from {} \
+             (rows {}, skipped {}, dup {}, unsorted {})",
+            rep.loaded, path, rep.rows, rep.skipped, rep.duplicates, rep.unsorted,
+        ));
+
+        if rep.skipped > 1 {
+            log_warn(format_args!("first skipped line: {}", rep.first_error,));
+        }
+
+        bars
+    };
+
+    bars.retain(|b| {
+        args.from.is_none_or(|t| b.time >= t) && args.to.is_none_or(|t| b.time < t + DAY)
+    });
+
+    if bars.len() < 2000 {
+        return Err((
+            1,
+            format!("need at least 2000 M1 bars, have {}", bars.len()),
+        ));
+    }
+
+    let mut sc = SimConfig::default();
+
+    sc.symbol.name = args.symbol;
+    sc.symbol.stops_level = args.stops_level;
+
+    sc.initial_balance = args.balance;
+    sc.account_leverage = args.account_leverage;
+    sc.default_spread_points = args.spread_points;
+
+    sc.commission_per_million = if args.sim_commission >= 0.0 {
+        args.sim_commission
+    } else {
+        cfg.commission_per_million
+    };
+
+    sc.slippage_usd = if args.sim_slippage >= 0.0 {
+        args.sim_slippage
+    } else {
+        cfg.slippage_usd
+    };
+
+    sc.stop_slippage_usd = if args.sim_stop_slippage >= 0.0 {
+        args.sim_stop_slippage
+    } else {
+        cfg.stop_slippage_usd
+    };
+
+    sc.margin_mode = if args.netting {
+        MarginMode::Netting
+    } else {
+        MarginMode::Hedging
+    };
+
+    let log_trades = cfg.log_trades;
+    let log_signals = cfg.log_signals;
+
+    let mut broker = SimBroker::new(bars, sc);
+
+    set_log_prefix(&format_time(broker.server_time(), false));
+
+    log_info(format_args!("config: {}", dump_config(&cfg)));
+
+    let mut ea = XauScalp::new(cfg, None);
+
+    ea.init(&broker).map_err(|e| (3, e))?;
+
+    for i in 1..broker.size() {
+        set_log_prefix(&format_time(broker.bars()[i].time, false));
+
+        broker.begin_bar(i);
+
+        ea.on_tick(&mut broker);
+
+        broker.end_bar(i);
+
+        ea.process_deals(&mut broker);
+    }
+
+    broker.close_all("end of test");
+
+    ea.process_deals(&mut broker);
+    ea.deinit();
+
+    set_log_prefix("");
+
+    print_report(&broker, &ea, args.balance, log_trades, log_signals);
+
+    if let Some(path) = &args.equity_csv {
+        write_equity_curve(&broker, path).map_err(|e| (1, e.to_string()))?;
+
+        println!("equity curve     : {}", path);
+    }
+
+    Ok(())
+}
+
+fn print_report(
+    broker: &SimBroker,
+    ea: &XauScalp,
+    balance: f64,
+    log_trades: bool,
+    log_signals: bool,
+) {
+    let s = broker.stats();
+    let bars = broker.bars();
+
+    let ret = (s.final_equity / balance - 1.0) * 100.0;
+
+    let win_rate = if s.trades > 0 {
+        100.0 * f64::from(s.wins) / f64::from(s.trades)
+    } else {
+        0.0
+    };
+
+    let avg_trade = if s.trades > 0 {
+        s.net / f64::from(s.trades)
+    } else {
+        0.0
+    };
+
+    let score = if s.trades < 30 {
+        0.0
+    } else {
+        s.net / s.max_dd_pct.max(1.0)
+    };
+
+    println!("\n================ XauScalp backtest ================");
+
+    println!(
+        "period           : {} -> {} ({} bars)",
+        format_time(bars.first().unwrap().time, false),
+        format_time(bars.last().unwrap().time, false),
+        bars.len(),
+    );
+
+    println!(
+        "signals / blocked: {} / {}   opened: {}",
+        ea.signals_seen(),
+        ea.signals_blocked(),
+        ea.opened(),
+    );
+
+    println!(
+        "trades           : {}  (win {} / loss {}, win rate {:.1}%)",
+        s.trades, s.wins, s.losses, win_rate,
+    );
+
+    println!(
+        "exits            : tp {}  sl {}  expert/time {}  stopout {}",
+        s.exits_tp, s.exits_sl, s.exits_expert, s.exits_stopout,
+    );
+
+    println!(
+        "net profit       : {:.2}  ({:.2}%)   commission {:.2}",
+        s.net, ret, s.commission,
+    );
+
+    println!(
+        "profit factor    : {:.3}   avg trade {:.2}",
+        s.profit_factor(),
+        avg_trade,
+    );
+
+    println!(
+        "max drawdown     : {:.2} ({:.2}%)   max consec. losses {}",
+        s.max_dd_abs, s.max_dd_pct, s.max_consec_losses,
+    );
+
+    println!("final equity     : {:.2}", s.final_equity);
+    println!("OnTester score   : {:.4}", score);
+
+    if ea.risk().halted() {
+        println!("HALTED           : {}", ea.risk().halt_reason(),);
+    }
+
+    if log_trades {
+        println!("trade journal    : {}", ea.journal().trade_file(),);
+    }
+
+    if log_signals {
+        println!("signal journal   : {}", ea.journal().signal_file(),);
+    }
+}
+
+fn write_equity_curve(broker: &SimBroker, path: &str) -> std::io::Result<()> {
+    let file = File::create(path)?;
+    let mut writer = BufWriter::new(file);
+
+    writeln!(writer, "time_server,equity")?;
+
+    let curve = broker.equity_curve();
+
+    for &(time, equity) in curve.iter().step_by(60) {
+        writeln!(writer, "{},{}", format_time(time, false), equity,)?;
+    }
+
+    if let Some(&(time, equity)) = curve.last() {
+        writeln!(writer, "{},{}", format_time(time, false), equity,)?;
+    }
+
+    writer.flush()
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args() {
+        Ok(Some(args)) => args,
+
+        Ok(None) => {
+            usage();
+            return ExitCode::SUCCESS;
+        }
+
+        Err(e) => {
+            eprintln!("{}", e);
+            usage();
+
+            return ExitCode::from(2);
+        }
+    };
+
+    match run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+
+        Err((code, message)) => {
+            log_error(&message);
+            ExitCode::from(code)
+        }
+    }
+}

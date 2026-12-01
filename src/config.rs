@@ -39,7 +39,7 @@ pub struct Config {
     pub allow_live_account: bool,
     pub max_bar_gap_minutes: i32,
 
-    pub magic: i32,
+    pub magic: i64,
     pub deviation_points: i32,
     pub retries: i32,
     pub comment: String,

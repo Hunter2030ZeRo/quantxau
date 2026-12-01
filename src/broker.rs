@@ -121,7 +121,7 @@ pub enum DealReason {
     Other,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Deal {
     pub ticket: u64,
     pub position_id: u64,
@@ -182,6 +182,10 @@ pub trait Broker {
     fn bars_available(&self) -> i32;
 
     fn sleep_ms(&mut self, _ms: i32) {}
+
+    fn pop_deal(&mut self) -> Option<Deal> {
+        None
+    }
 }
 
 pub trait Calendar {
