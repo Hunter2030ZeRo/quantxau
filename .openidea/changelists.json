@@ -1,0 +1,15 @@
+{
+  "lists": [
+    {
+      "id": "default",
+      "name": "Changes",
+      "comment": "",
+      "appliedCommit": null
+    }
+  ],
+  "active": "default",
+  "files": {
+    "src/clock.rs": "default",
+    "src/lib.rs": "default"
+  }
+}

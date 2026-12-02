@@ -182,7 +182,6 @@ impl SignalEngine {
 
         let mut gain = 0.0;
         let mut loss = 0.0;
-        let mut rsi = 50.0;
 
         let pf = f64::from(period);
 
@@ -200,17 +199,13 @@ impl SignalEngine {
                 gain = (gain * (pf - 1.0) + up) / pf;
                 loss = (loss * (pf - 1.0) + down) / pf;
             }
-
-            if i >= p {
-                rsi = if loss == 0.0 {
-                    if gain == 0.0 { 50.0 } else { 100.0 }
-                } else {
-                    100.0 - 100.0 / (1.0 + gain / loss)
-                };
-            }
         }
 
-        rsi
+        if loss == 0.0 {
+            if gain == 0.0 { 50.0 } else { 100.0 }
+        } else {
+            100.0 - 100.0 / (1.0 + gain / loss)
+        }
     }
 
     fn streak(&self) -> i32 {
