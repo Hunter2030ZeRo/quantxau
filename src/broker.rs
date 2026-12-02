@@ -190,6 +190,10 @@ pub trait Broker {
     fn closed_bars(&self, _count: i32) -> Option<&[Bar]> {
         None
     }
+
+    fn closed_history(&self) -> Option<&[Bar]> {
+        None
+    }
 }
 
 pub trait Calendar {

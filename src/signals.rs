@@ -51,12 +51,14 @@ pub struct SignalEngine {
     last_utc: Time,
 
     n: usize,
+    rsi_window: Option<RsiWindow>,
 }
 
 impl SignalEngine {
     pub fn configure(&mut self, cfg: &SignalConfig) {
         self.cfg = *cfg;
         self.n = 0;
+        self.rsi_window = None;
     }
 
     pub fn config(&self) -> &SignalConfig {
@@ -76,7 +78,7 @@ impl SignalEngine {
 
     pub fn last_close(&self) -> f64 {
         if self.n > 0 {
-            self.close[self.n - 1]
+            self.close.last().copied().unwrap_or(0.0)
         } else {
             0.0
         }
@@ -92,6 +94,7 @@ impl SignalEngine {
 
     pub fn load(&mut self, bars: &[Bar], clock: &Clock) -> bool {
         self.n = 0;
+        self.rsi_window = None;
 
         let count = bars.len();
 
@@ -269,7 +272,7 @@ impl SignalEngine {
         let today = day_number(self.utc[last]);
 
         let mut pv = 0.0;
-        let mut volume = 0.0;
+        let volume = 0.0;
 
         for i in (0..self.n).rev() {
             if day_number(self.utc[i]) != today {
@@ -350,6 +353,20 @@ impl SignalEngine {
     }
 
     fn raw_direction(&self) -> (i32, f64) {
+        if let Some(state) = &self.rsi_window {
+            let value = state.value();
+
+            let dir = if value > 100.0 - self.cfg.rsi_low {
+                1
+            } else if value < self.cfg.rsi_low {
+                -1
+            } else {
+                0
+            };
+
+            return (dir, value);
+        }
+
         let last = self.n - 1;
         let atr = self.atr;
         let close = self.close[last];
@@ -500,6 +517,279 @@ impl SignalEngine {
             self.cfg.atr_period,
         )
     }
+
+    pub(crate) fn load_rsi_history(&mut self, history: &[Bar], clock: &Clock) -> bool {
+        let width = self.required_bars() as usize;
+        let end = history.len();
+        let start = end.saturating_sub(width);
+
+        let window = &history[start..end];
+
+        if self.cfg.family != Family::Rsi
+            || self.cfg.rsi_period < 2
+            || window.len() <= self.cfg.rsi_period as usize + 1
+        {
+            return self.load(window, clock);
+        }
+
+        let mut state = self
+            .rsi_window
+            .take()
+            .filter(|s| s.width == width && s.end <= end && end - s.rebased_at < width);
+
+        if let Some(s) = state.as_mut() {
+            if !s.advance(history) {
+                state = None;
+            }
+        }
+
+        let Some(state) = state.or_else(|| RsiWindow::rebuild(history, width, &self.cfg)) else {
+            return self.load(window, clock);
+        };
+
+        let last = &history[end - 1];
+
+        self.last_open = last.open;
+        self.last_server = last.time;
+        self.last_utc = clock.server_to_utc(last.time);
+
+        self.close.clear();
+        self.close.push(last.close);
+
+        self.atr = state.atr;
+        self.n = end - start;
+
+        self.rsi_window = Some(state);
+
+        true
+    }
+}
+
+#[derive(Debug)]
+struct RsiWindow {
+    start: usize,
+    end: usize,
+    width: usize,
+    period: usize,
+    rebased_at: usize,
+
+    alpha: f64,
+    beta: f64,
+    atr_tail: f64,
+    rsi_tail: f64,
+
+    atr: f64,
+    gain: f64,
+    loss: f64,
+
+    seed_gain: f64,
+    seed_loss: f64,
+
+    up_count: usize,
+    down_count: usize,
+}
+
+impl RsiWindow {
+    #[inline]
+    fn range(b: &Bar) -> f64 {
+        b.high - b.low
+    }
+
+    #[inline]
+    fn true_range(prev: &Bar, b: &Bar) -> f64 {
+        Self::range(b)
+            .max((b.high - prev.close).abs())
+            .max((b.low - prev.close).abs())
+    }
+
+    #[inline]
+    fn changes(prev: &Bar, b: &Bar) -> (f64, f64) {
+        let d = b.close - prev.close;
+
+        (d.max(0.0), (-d).max(0.0))
+    }
+
+    #[inline]
+    fn valid_bar(b: &Bar) -> bool {
+        b.open.is_finite()
+            && b.high.is_finite()
+            && b.low.is_finite()
+            && b.close.is_finite()
+            && b.high >= b.low
+            && b.close > 0.0
+    }
+
+    fn usable(&self) -> bool {
+        self.atr.is_finite()
+            && self.atr >= 0.0
+            && self.gain.is_finite()
+            && self.gain >= 0.0
+            && self.loss.is_finite()
+            && self.loss >= 0.0
+            && self.seed_gain.is_finite()
+            && self.seed_loss.is_finite()
+    }
+
+    fn rebuild(history: &[Bar], width: usize, cfg: &SignalConfig) -> Option<Self> {
+        if cfg.rsi_period < 2 || cfg.atr_period < 2 {
+            return None;
+        }
+
+        let period = cfg.rsi_period as usize;
+        let end = history.len();
+        let start = end.saturating_sub(width);
+
+        if end - start <= period + 1 {
+            return None;
+        }
+
+        let pf = f64::from(cfg.rsi_period);
+
+        let alpha = 2.0 / (f64::from(cfg.atr_period) + 1.0);
+        let beta = 1.0 - alpha;
+
+        let first = &history[start];
+
+        if !Self::valid_bar(first) {
+            return None;
+        }
+
+        let mut state = Self {
+            start,
+            end,
+            width,
+            period,
+            rebased_at: end,
+
+            alpha,
+            beta,
+            atr_tail: beta.powi((width - 1) as i32),
+
+            rsi_tail: ((pf - 1.0) / pf).powi((width - 1 - period) as i32),
+
+            atr: Self::range(first),
+            gain: 0.0,
+            loss: 0.0,
+
+            seed_gain: 0.0,
+            seed_loss: 0.0,
+
+            up_count: 0,
+            down_count: 0,
+        };
+
+        for i in start + 1..end {
+            let prev = &history[i - 1];
+            let b = &history[i];
+
+            if !Self::valid_bar(b) || b.time <= prev.time {
+                return None;
+            }
+
+            let tr = Self::true_range(prev, b);
+
+            state.atr = alpha * tr + beta * state.atr;
+
+            let (up, down) = Self::changes(prev, b);
+
+            state.up_count += usize::from(up > 0.0);
+            state.down_count += usize::from(down > 0.0);
+
+            if i <= start + period {
+                state.gain += up / pf;
+                state.loss += down / pf;
+
+                state.seed_gain = state.gain;
+                state.seed_loss = state.loss;
+            } else {
+                state.gain = (state.gain * (pf - 1.0) + up) / pf;
+                state.loss = (state.loss * (pf - 1.0) + down) / pf;
+            }
+        }
+
+        state.usable().then_some(state)
+    }
+
+    fn advance(&mut self, history: &[Bar]) -> bool {
+        let pf = self.period as f64;
+
+        while self.end < history.len() {
+            let i = self.end;
+
+            let prev = &history[i - 1];
+            let b = &history[i];
+
+            if !Self::valid_bar(b) || b.time <= prev.time {
+                return false;
+            }
+
+            let tr = Self::true_range(prev, b);
+            let (up, down) = Self::changes(prev, b);
+
+            self.atr = self.alpha * tr + self.beta * self.atr;
+            self.gain = (self.gain * (pf - 1.0) + up) / pf;
+            self.loss = (self.loss * (pf - 1.0) + down) / pf;
+
+            self.up_count += usize::from(up > 0.0);
+            self.down_count += usize::from(down > 0.0);
+
+            // Shift the window when it is full
+            if self.end - self.start == self.width {
+                let s = self.start;
+
+                let old = &history[s];
+                let next = &history[s + 1];
+
+                // Correct the ATR init
+                self.atr += self.atr_tail
+                    * (Self::range(next)
+                        - self.beta * Self::range(old)
+                        - self.alpha * Self::true_range(old, next));
+
+                let (old_up, old_down) = Self::changes(old, next);
+
+                // Correct the RSI init
+                self.gain += self.rsi_tail * ((self.seed_gain - old_up) / pf);
+                self.loss += self.rsi_tail * ((self.seed_loss - old_down) / pf);
+
+                // Update the rolling RSI seed
+                let (new_up, new_down) =
+                    Self::changes(&history[s + self.period], &history[s + self.period + 1]);
+
+                self.seed_gain += (new_up - old_up) / pf;
+                self.seed_loss += (new_down - old_down) / pf;
+
+                self.up_count -= usize::from(old_up > 0.0);
+                self.down_count -= usize::from(old_down > 0.0);
+
+                self.start += 1;
+            }
+
+            if self.up_count == 0 {
+                self.gain = 0.0;
+            }
+
+            if self.down_count == 0 {
+                self.loss = 0.0;
+            }
+
+            self.end += 1;
+
+            if !self.usable() {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    fn value(&self) -> f64 {
+        if self.loss == 0.0 {
+            if self.gain == 0.0 { 50.0 } else { 100.0 }
+        } else {
+            100.0 - 100.0 / (1.0 + self.gain / self.loss)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -607,5 +897,60 @@ mod tests {
         assert!(engine.load(&bars, &clock));
         assert_eq!(engine.direction().0, 1);
         assert!(engine.describe().starts_with("hour/follow"));
+    }
+
+    #[test]
+    fn incremental_rsi_matches_reference() {
+        use crate::data::synthetic_bars;
+
+        let bars = synthetic_bars(4, 42, 2000.0);
+
+        let clock = Clock::default();
+
+        let cfg = SignalConfig {
+            family: Family::Rsi,
+            ..Default::default()
+        };
+
+        let mut reference = SignalEngine::default();
+        let mut incremental = SignalEngine::default();
+
+        reference.configure(&cfg);
+        incremental.configure(&cfg);
+
+        let width = reference.required_bars() as usize;
+
+        // Skipping bars also tests catch-up behavior.
+        for end in (300..=bars.len()).step_by(3) {
+            let history = &bars[..end];
+            let start = end.saturating_sub(width);
+
+            assert!(reference.load(&bars[start..end], &clock,));
+
+            assert!(incremental.load_rsi_history(history, &clock,));
+
+            let (ref_dir, ref_value) = reference.direction();
+            let (inc_dir, inc_value) = incremental.direction();
+
+            assert_eq!(ref_dir, inc_dir, "direction mismatch at {}", end);
+
+            assert!(
+                (ref_value - inc_value).abs() < 1e-8,
+                "RSI mismatch at {}: {} != {}",
+                end,
+                ref_value,
+                inc_value
+            );
+
+            assert!(
+                (reference.last_atr() - incremental.last_atr()).abs() < 1e-9,
+                "ATR mismatch at {}",
+                end
+            );
+
+            assert_eq!(reference.last_close(), incremental.last_close(),);
+
+            assert_eq!(reference.last_utc(), incremental.last_utc(),);
+        }
     }
 }

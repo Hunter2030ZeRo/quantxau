@@ -99,6 +99,7 @@ pub struct SimBroker {
     consec_losses: i32,
 
     curve: Vec<(Time, f64)>,
+    record_curve: bool,
 }
 
 impl SimBroker {
@@ -131,6 +132,7 @@ impl SimBroker {
 
             consec_losses: 0,
             curve: Vec::new(),
+            record_curve: true,
         };
 
         if !broker.bars.is_empty() {
@@ -158,6 +160,10 @@ impl SimBroker {
 
     pub fn equity_curve(&self) -> &[(Time, f64)] {
         &self.curve
+    }
+
+    pub fn set_record_curve(&mut self, enabled: bool) {
+        self.record_curve = enabled;
     }
 
     fn spread_of(&self, b: &Bar) -> f64 {
@@ -410,7 +416,9 @@ impl SimBroker {
     fn mark(&mut self, t: Time) {
         let eq = self.equity();
 
-        self.curve.push((t, eq));
+        if self.record_curve {
+            self.curve.push((t, eq));
+        }
 
         if eq > self.stats.peak_equity {
             self.stats.peak_equity = eq;
@@ -695,6 +703,10 @@ impl Broker for SimBroker {
         let begin = end.saturating_sub(count as usize);
 
         Some(&self.bars[begin..end])
+    }
+
+    fn closed_history(&self) -> Option<&[Bar]> {
+        Some(&self.bars[..self.cur])
     }
 }
 

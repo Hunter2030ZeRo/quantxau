@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::process::ExitCode;
 use std::str::FromStr;
+use std::time::Instant;
 
 use quantxau::broker::{Broker, MarginMode};
 use quantxau::clock::{DAY, format_time, parse_time};
@@ -205,7 +206,11 @@ fn parse_args() -> Result<Option<Args>, String> {
 }
 
 fn run(args: Args) -> Result<(), (u8, String)> {
+    let log_enabled = args.log_level != LogLevel::Off;
     set_log_level(args.log_level);
+
+    let run_start = Instant::now();
+    let timings = env::var_os("QUANTXAU_TIMINGS").is_some();
 
     let mut cfg = Config::default();
 
@@ -220,6 +225,8 @@ fn run(args: Args) -> Result<(), (u8, String)> {
 
         apply_config_kv(key, value, &mut cfg).map_err(|e| (2, format!("--set {}: {}", kv, e)))?;
     }
+
+    let data_start = Instant::now();
 
     let mut bars = if args.synthetic_days > 0 {
         let bars = synthetic_bars(args.synthetic_days, args.seed, 2000.0);
@@ -262,6 +269,9 @@ fn run(args: Args) -> Result<(), (u8, String)> {
     bars.retain(|b| {
         args.from.is_none_or(|t| b.time >= t) && args.to.is_none_or(|t| b.time < t + DAY)
     });
+
+    let data_elapsed = data_start.elapsed();
+    let init_start = Instant::now();
 
     if bars.len() < 2000 {
         return Err((
@@ -308,6 +318,8 @@ fn run(args: Args) -> Result<(), (u8, String)> {
 
     let mut broker = SimBroker::new(bars, sc);
 
+    broker.set_record_curve(args.equity_csv.is_some());
+
     set_log_prefix(&format_time(broker.server_time(), false));
 
     log_info(format_args!("config: {}", dump_config(&cfg)));
@@ -316,8 +328,13 @@ fn run(args: Args) -> Result<(), (u8, String)> {
 
     ea.init(&broker).map_err(|e| (3, e))?;
 
+    let init_elapsed = init_start.elapsed();
+    let loop_start = Instant::now();
+
     for i in 1..broker.size() {
-        set_log_prefix(&format_time(broker.bars()[i].time, false));
+        if log_enabled {
+            set_log_prefix(&format_time(broker.bars()[i].time, false));
+        }
 
         broker.begin_bar(i);
 
@@ -327,6 +344,8 @@ fn run(args: Args) -> Result<(), (u8, String)> {
 
         ea.process_deals(&mut broker);
     }
+
+    let loop_elapsed = loop_start.elapsed();
 
     broker.close_all("end of test");
 
@@ -341,6 +360,30 @@ fn run(args: Args) -> Result<(), (u8, String)> {
         write_equity_curve(&broker, path).map_err(|e| (1, e.to_string()))?;
 
         println!("equity curve     : {}", path);
+    }
+
+    if timings {
+        eprintln!("\n============ Performance ============");
+
+        eprintln!(
+            "Data preparation : {:.3} ms",
+            data_elapsed.as_secs_f64() * 1000.0,
+        );
+
+        eprintln!(
+            "Initialization   : {:.3} ms",
+            init_elapsed.as_secs_f64() * 1000.0,
+        );
+
+        eprintln!(
+            "Backtest loop    : {:.3} ms",
+            loop_elapsed.as_secs_f64() * 1000.0,
+        );
+
+        eprintln!(
+            "Total run        : {:.3} ms",
+            run_start.elapsed().as_secs_f64() * 1000.0,
+        );
     }
 
     Ok(())
