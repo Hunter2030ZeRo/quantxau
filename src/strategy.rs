@@ -272,7 +272,11 @@ impl XauScalp {
                 return false;
             }
 
-            return self.signals.load_history(history, &self.clock);
+            return self.signals.load_history_with_features(
+                history,
+                broker.closed_features(),
+                &self.clock,
+            );
         }
 
         if let Some(bars) = broker.closed_bars(need) {
@@ -619,7 +623,7 @@ mod tests {
     fn end_to_end_synthetic() {
         let bars = synthetic_bars(15, 7, 2000.0);
 
-        let mut broker = SimBroker::new(bars, SimConfig::default());
+        let mut broker = SimBroker::new(&bars, SimConfig::default());
 
         let cfg = Config {
             news_source: NewsSource::Off,

@@ -1,0 +1,13 @@
+[build]
+jobs = 22
+
+rustflags = [
+    "-Zunstable-options",
+    "--jobs=22",
+    "--jobs-frontend=8",
+    "--jobs-backend=22",
+    "--jobs-linker=22",
+
+    "-Ctarget-cpu=native",
+    "-Zmir-opt-level=4",
+]

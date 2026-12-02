@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 
 use crate::clock::{Clock, day_number, format_time, minute_of_day};
 use crate::log::log_warn;
+use crate::market_features::BarFeatures;
 use crate::types::{Bar, Family, Mode, Time};
 
 #[derive(Debug)]
@@ -473,7 +474,23 @@ impl<const ATR: bool> SmoothWindow<ATR> {
             && b.close >= 0.0
     }
 
-    fn rebuild(history: &[Bar], width: usize, period: i32) -> Option<Self> {
+    #[inline]
+    fn history_sample(history: &[Bar], features: Option<&[BarFeatures]>, i: usize) -> f64 {
+        if ATR {
+            if let Some(features) = features {
+                return features[i].true_range;
+            }
+        }
+
+        Self::sample(&history[i - 1], &history[i])
+    }
+
+    fn rebuild(
+        history: &[Bar],
+        width: usize,
+        period: i32,
+        features: Option<&[BarFeatures]>,
+    ) -> Option<Self> {
         if period <= 0 || width < 2 {
             return None;
         }
@@ -504,7 +521,7 @@ impl<const ATR: bool> SmoothWindow<ATR> {
                 return None;
             }
 
-            value = alpha * Self::sample(prev, b) + beta * value;
+            value = alpha * Self::history_sample(history, features, i) + beta * value;
         }
 
         if !value.is_finite() || value < 0.0 {
@@ -526,7 +543,7 @@ impl<const ATR: bool> SmoothWindow<ATR> {
         })
     }
 
-    fn advance(&mut self, history: &[Bar]) -> bool {
+    fn advance(&mut self, history: &[Bar], features: Option<&[BarFeatures]>) -> bool {
         while self.end < history.len() {
             let i = self.end;
 
@@ -537,7 +554,8 @@ impl<const ATR: bool> SmoothWindow<ATR> {
                 return false;
             }
 
-            self.value = self.alpha * Self::sample(prev, b) + self.beta * self.value;
+            self.value =
+                self.alpha * Self::history_sample(history, features, i) + self.beta * self.value;
 
             if self.end - self.start == self.width {
                 let old = &history[self.start];
@@ -546,7 +564,7 @@ impl<const ATR: bool> SmoothWindow<ATR> {
                 self.value += self.tail
                     * (Self::seed(next)
                         - self.beta * Self::seed(old)
-                        - self.alpha * Self::sample(old, next));
+                        - self.alpha * Self::history_sample(history, features, self.start + 1));
                 self.start += 1;
             }
 
@@ -560,19 +578,25 @@ impl<const ATR: bool> SmoothWindow<ATR> {
         true
     }
 
-    fn update(old: Option<Self>, history: &[Bar], width: usize, period: i32) -> Option<Self> {
+    fn update(
+        old: Option<Self>,
+        history: &[Bar],
+        width: usize,
+        period: i32,
+        features: Option<&[BarFeatures]>,
+    ) -> Option<Self> {
         if let Some(mut state) = old {
             if state.width == width
                 && state.period == period
                 && state.end <= history.len()
                 && history.len() - state.rebased_at < width
-                && state.advance(history)
+                && state.advance(history, features)
             {
                 return Some(state);
             }
         }
 
-        Self::rebuild(history, width, period)
+        Self::rebuild(history, width, period, features)
     }
 }
 
@@ -1105,7 +1129,14 @@ impl SignalEngine {
         )
     }
 
-    pub(crate) fn load_history(&mut self, history: &[Bar], clock: &Clock) -> bool {
+    pub(crate) fn load_history_with_features(
+        &mut self,
+        history: &[Bar],
+        features: Option<&[BarFeatures]>,
+        clock: &Clock,
+    ) -> bool {
+        let features = features.filter(|f| f.len() == history.len());
+
         let width = self.required_bars() as usize;
         let end = history.len();
         let start = end.saturating_sub(width);
@@ -1119,9 +1150,13 @@ impl SignalEngine {
             return self.load(window, clock);
         }
 
-        let Some(atr) =
-            AtrWindow::update(self.atr_window.take(), history, width, self.cfg.atr_period)
-        else {
+        let Some(atr) = AtrWindow::update(
+            self.atr_window.take(),
+            history,
+            width,
+            self.cfg.atr_period,
+            features,
+        ) else {
             return self.load(window, clock);
         };
 
@@ -1144,13 +1179,13 @@ impl SignalEngine {
                         .filter(|s| s.width == width && s.end <= end && end - s.rebased_at < width);
 
                     if let Some(s) = state.as_mut() {
-                        if !s.advance(history) {
+                        if !s.advance(history, features) {
                             state = None;
                         }
                     }
 
                     let Some(state) =
-                        state.or_else(|| RsiWindow::rebuild(history, width, &self.cfg))
+                        state.or_else(|| RsiWindow::rebuild(history, width, &self.cfg, features))
                     else {
                         return self.load(window, clock);
                     };
@@ -1176,6 +1211,7 @@ impl SignalEngine {
                         history,
                         width,
                         self.cfg.lookback,
+                        features,
                     ) else {
                         return self.load(window, clock);
                     };
@@ -1298,6 +1334,10 @@ impl SignalEngine {
         true
     }
 
+    pub(crate) fn load_history(&mut self, history: &[Bar], clock: &Clock) -> bool {
+        self.load_history_with_features(history, None, clock)
+    }
+
     fn history_streak(bars: &[Bar]) -> i32 {
         let mut sign = 0;
         let mut count = 0;
@@ -1375,6 +1415,15 @@ impl RsiWindow {
             && b.close > 0.0
     }
 
+    #[inline]
+    fn history_delta(history: &[Bar], features: Option<&[BarFeatures]>, i: usize) -> f64 {
+        if let Some(features) = features {
+            features[i].close_delta
+        } else {
+            history[i].close - history[i - 1].close
+        }
+    }
+
     fn usable(&self) -> bool {
         self.gain.is_finite()
             && self.gain >= 0.0
@@ -1386,7 +1435,12 @@ impl RsiWindow {
             && self.seed_loss >= 0.0
     }
 
-    fn rebuild(history: &[Bar], width: usize, cfg: &SignalConfig) -> Option<Self> {
+    fn rebuild(
+        history: &[Bar],
+        width: usize,
+        cfg: &SignalConfig,
+        features: Option<&[BarFeatures]>,
+    ) -> Option<Self> {
         if cfg.rsi_period < 2 || cfg.atr_period < 2 {
             return None;
         }
@@ -1400,9 +1454,6 @@ impl RsiWindow {
         }
 
         let pf = f64::from(cfg.rsi_period);
-
-        let alpha = 2.0 / (f64::from(cfg.atr_period) + 1.0);
-        let beta = 1.0 - alpha;
 
         let first = &history[start];
 
@@ -1437,9 +1488,10 @@ impl RsiWindow {
                 return None;
             }
 
-            let tr = Self::true_range(prev, b);
+            let delta = Self::history_delta(history, features, i);
 
-            let (up, down) = Self::changes(prev, b);
+            let up = delta.max(0.0);
+            let down = (-delta).max(0.0);
 
             state.up_count += usize::from(up > 0.0);
             state.down_count += usize::from(down > 0.0);
@@ -1459,7 +1511,7 @@ impl RsiWindow {
         state.usable().then_some(state)
     }
 
-    fn advance(&mut self, history: &[Bar]) -> bool {
+    fn advance(&mut self, history: &[Bar], features: Option<&[BarFeatures]>) -> bool {
         let pf = self.period as f64;
 
         while self.end < history.len() {
@@ -1471,9 +1523,10 @@ impl RsiWindow {
             if !Self::valid_bar(b) || b.time <= prev.time {
                 return false;
             }
+            let delta = Self::history_delta(history, features, i);
 
-            let tr = Self::true_range(prev, b);
-            let (up, down) = Self::changes(prev, b);
+            let up = delta.max(0.0);
+            let down = (-delta).max(0.0);
 
             self.gain = (self.gain * (pf - 1.0) + up) / pf;
             self.loss = (self.loss * (pf - 1.0) + down) / pf;
@@ -1483,20 +1536,19 @@ impl RsiWindow {
 
             // Shift the window when it is full
             if self.end - self.start == self.width {
-                let s = self.start;
+                let old_delta = Self::history_delta(history, features, self.start + 1);
+                let new_delta =
+                    Self::history_delta(history, features, self.start + self.period + 1);
 
-                let old = &history[s];
-                let next = &history[s + 1];
+                let old_up = old_delta.max(0.0);
+                let old_down = (-old_delta).max(0.0);
 
-                let (old_up, old_down) = Self::changes(old, next);
+                let new_up = new_delta.max(0.0);
+                let new_down = (-new_delta).max(0.0);
 
                 // Correct the RSI init
                 self.gain += self.rsi_tail * ((self.seed_gain - old_up) / pf);
                 self.loss += self.rsi_tail * ((self.seed_loss - old_down) / pf);
-
-                // Update the rolling RSI seed
-                let (new_up, new_down) =
-                    Self::changes(&history[s + self.period], &history[s + self.period + 1]);
 
                 self.seed_gain += (new_up - old_up) / pf;
                 self.seed_loss += (new_down - old_down) / pf;
@@ -1538,6 +1590,7 @@ impl RsiWindow {
 mod tests {
     use super::*;
     use crate::clock::{HOUR, MINUTE, make_time};
+    use crate::market_features::MarketFeatures;
     use crate::types::UtcMode;
 
     fn flat_bars(n: usize, start: Time) -> Vec<Bar> {
@@ -1735,6 +1788,90 @@ mod tests {
                 assert!(reference.load(&bars[start..end], &clock,));
 
                 assert!(optimized.load_history(&bars[..end], &clock,));
+
+                let (rd, rv) = reference.direction();
+                let (od, ov) = optimized.direction();
+
+                if family == Family::Vwap && rd != od {
+                    dbg!(
+                        end,
+                        rd,
+                        od,
+                        rv,
+                        ov,
+                        reference.last_atr(),
+                        optimized.last_atr(),
+                        reference.last_close(),
+                        optimized.last_close(),
+                        reference.session_vwap(),
+                        reference.cfg.threshold,
+                        &optimized.session_window,
+                    );
+                }
+
+                assert_eq!(rd, od, "{family:?}: direction at {end}");
+
+                assert!(
+                    (rv - ov).abs() < 1e-8,
+                    "{family:?}: value at {end}: {rv} != {ov}"
+                );
+
+                assert!(
+                    (reference.last_atr() - optimized.last_atr()).abs() < 1e-9,
+                    "{family:?}: ATR at {end}"
+                );
+
+                assert_eq!(reference.last_close(), optimized.last_close(),);
+
+                assert_eq!(reference.last_utc(), optimized.last_utc(),);
+            }
+        }
+    }
+
+    #[test]
+    fn history_with_features_matches_reference() {
+        use crate::data::synthetic_bars;
+
+        let bars = synthetic_bars(4, 42, 2000.0);
+        let features = MarketFeatures::build(&bars, cfg!(feature = "portable-simd")).unwrap();
+        let clock = Clock::default();
+
+        let families = [
+            Family::Breakout,
+            Family::ZScore,
+            Family::Impulse,
+            Family::Rsi,
+            Family::Streak,
+            Family::Orb,
+            Family::Vwap,
+            Family::Momentum,
+            Family::Hour,
+        ];
+
+        for family in families {
+            let cfg = SignalConfig {
+                family,
+                ..Default::default()
+            };
+
+            let mut reference = SignalEngine::default();
+            let mut optimized = SignalEngine::default();
+
+            reference.configure(&cfg);
+            optimized.configure(&cfg);
+
+            let width = reference.required_bars() as usize;
+
+            for end in (300..=bars.len()).step_by(7) {
+                let start = end.saturating_sub(width);
+
+                assert!(reference.load(&bars[start..end], &clock,));
+
+                assert!(optimized.load_history_with_features(
+                    &bars[..end],
+                    Some(&features.values()[..end]),
+                    &clock,
+                ));
 
                 let (rd, rv) = reference.direction();
                 let (od, ov) = optimized.direction();

@@ -1,6 +1,11 @@
 use std::fmt;
 use std::io::{self, Write};
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+static LOG_ENABLED: AtomicBool = AtomicBool::new(true);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum LogLevel {
@@ -24,6 +29,7 @@ static STATE: Mutex<LogState> = Mutex::new(LogState {
 
 pub fn set_log_level(lvl: LogLevel) {
     STATE.lock().unwrap().level = lvl;
+    LOG_ENABLED.store(lvl != LogLevel::Off, Ordering::Relaxed);
 }
 
 pub fn log_level() -> LogLevel {
@@ -37,6 +43,10 @@ pub fn set_log_prefix(prefix: &str) {
 }
 
 pub fn log_msg(lvl: LogLevel, msg: impl fmt::Display) {
+    if !LOG_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+
     let state = STATE.lock().unwrap();
 
     if lvl < state.level || lvl == LogLevel::Off {

@@ -4,6 +4,7 @@ use crate::broker::{
     Broker, Deal, DealEntry, DealReason, MarginMode, OrderResult, Position, SymbolSpec, Tick, rc,
 };
 use crate::log::log_error;
+use crate::market_features::{BarFeatures, MarketFeatures};
 use crate::types::{Bar, Time};
 
 #[derive(Debug, Clone)]
@@ -76,8 +77,8 @@ impl SimStats {
 }
 
 #[derive(Debug)]
-pub struct SimBroker {
-    bars: Vec<Bar>,
+pub struct SimBroker<'a> {
+    bars: &'a [Bar],
     cfg: SimConfig,
 
     cur: usize,
@@ -100,10 +101,11 @@ pub struct SimBroker {
 
     curve: Vec<(Time, f64)>,
     record_curve: bool,
+    features: Option<&'a [BarFeatures]>,
 }
 
-impl SimBroker {
-    pub fn new(bars: Vec<Bar>, cfg: SimConfig) -> Self {
+impl<'a> SimBroker<'a> {
+    pub fn new(bars: &'a [Bar], cfg: SimConfig) -> Self {
         let balance = cfg.initial_balance;
 
         let mut broker = Self {
@@ -133,6 +135,7 @@ impl SimBroker {
             consec_losses: 0,
             curve: Vec::new(),
             record_curve: true,
+            features: None,
         };
 
         if !broker.bars.is_empty() {
@@ -164,6 +167,15 @@ impl SimBroker {
 
     pub fn set_record_curve(&mut self, enabled: bool) {
         self.record_curve = enabled;
+    }
+
+    pub fn set_features(&mut self, features: &'a MarketFeatures<'_>) {
+        assert!(
+            std::ptr::eq(self.bars, features.bars()),
+            "market features belong to a different dataset"
+        );
+
+        self.features = Some(features.values());
     }
 
     fn spread_of(&self, b: &Bar) -> f64 {
@@ -454,7 +466,7 @@ impl SimBroker {
     }
 }
 
-impl Broker for SimBroker {
+impl Broker for SimBroker<'_> {
     fn symbol(&self) -> &SymbolSpec {
         &self.cfg.symbol
     }
@@ -485,6 +497,10 @@ impl Broker for SimBroker {
 
     fn margin_mode(&self) -> MarginMode {
         self.cfg.margin_mode
+    }
+
+    fn closed_features(&self) -> Option<&[BarFeatures]> {
+        Some(&self.features?[..self.cur])
     }
 
     fn equity(&self) -> f64 {
@@ -734,7 +750,9 @@ mod tests {
 
     #[test]
     fn executor_direction_and_stops_for_sell() {
-        let mut b = SimBroker::new(flat_bars(10), SimConfig::default());
+        let bars = flat_bars(10);
+
+        let mut b = SimBroker::new(&bars, SimConfig::default());
 
         let mut ex = Executor::default();
         ex.configure(7, 30, 3);
@@ -752,7 +770,9 @@ mod tests {
 
     #[test]
     fn closed_bars_exclude_current() {
-        let mut b = SimBroker::new(flat_bars(10), SimConfig::default());
+        let bars = flat_bars(10);
+
+        let mut b = SimBroker::new(&bars, SimConfig::default());
 
         b.begin_bar(5);
 
@@ -778,7 +798,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut b = SimBroker::new(bars, cfg);
+        let mut b = SimBroker::new(&bars, cfg);
 
         let r = b.market_order(1, 0.1, 2000.0, 1999.0, 2001.0, 30, 7, "test");
 

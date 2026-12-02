@@ -5,14 +5,18 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Instant;
 
+use rayon::prelude::*;
+use rayon::{ThreadPool, ThreadPoolBuilder};
+
 use quantxau::broker::{Broker, MarginMode};
 use quantxau::clock::{DAY, format_time, parse_time};
 use quantxau::config::{Config, apply_config_kv, dump_config, load_config_file};
 use quantxau::data::{LoadReport, load_bars_csv, synthetic_bars};
 use quantxau::log::{LogLevel, log_error, log_info, log_warn, set_log_level, set_log_prefix};
+use quantxau::market_features::MarketFeatures;
 use quantxau::sim_broker::{SimBroker, SimConfig};
 use quantxau::strategy::XauScalp;
-use quantxau::types::Time;
+use quantxau::types::{Bar, Time};
 
 struct Args {
     data_path: Option<String>,
@@ -205,6 +209,43 @@ fn parse_args() -> Result<Option<Args>, String> {
     Ok(Some(result))
 }
 
+fn run_one<R>(
+    mut broker: SimBroker<'_>,
+    cfg: Config,
+    log_enabled: bool,
+    summarize: impl FnOnce(&SimBroker<'_>, &XauScalp) -> R,
+) -> Result<R, String> {
+    let mut ea = XauScalp::new(cfg, None);
+
+    ea.init(&broker).map_err(|e| e.to_string())?;
+
+    for i in 1..broker.size() {
+        if log_enabled {
+            set_log_prefix(&format_time(broker.bars()[i].time, false));
+        }
+
+        broker.begin_bar(i);
+        ea.on_tick(&mut broker);
+        broker.end_bar(i);
+        ea.process_deals(&mut broker);
+    }
+
+    broker.close_all("end of test");
+    ea.process_deals(&mut broker);
+    ea.deinit();
+
+    Ok(summarize(&broker, &ea))
+}
+
+fn run_batch<C, R, F>(pool: &ThreadPool, bars: &[Bar], configs: Vec<C>, run: F) -> Vec<R>
+where
+    C: Send,
+    R: Send,
+    F: Fn(&[Bar], C) -> R + Send + Sync,
+{
+    pool.install(|| configs.into_par_iter().map(|cfg| run(bars, cfg)).collect())
+}
+
 fn run(args: Args) -> Result<(), (u8, String)> {
     let log_enabled = args.log_level != LogLevel::Off;
     set_log_level(args.log_level);
@@ -316,7 +357,117 @@ fn run(args: Args) -> Result<(), (u8, String)> {
     let log_trades = cfg.log_trades;
     let log_signals = cfg.log_signals;
 
-    let mut broker = SimBroker::new(bars, sc);
+    if std::env::var_os("QUANTXAU_BATCH").is_some() {
+        let prep_start = Instant::now();
+
+        let features = match std::env::var("QUANTXAU_FEATURES").ok().as_deref() {
+            Some("scalar") => Some(
+                MarketFeatures::build(&bars, false)
+                    .ok_or_else(|| (3, "scalar preprocessing failed".to_string()))?,
+            ),
+
+            Some("simd") => Some(
+                MarketFeatures::build(&bars, true)
+                    .ok_or_else(|| (3, "SIMD unavailable or invalid data".to_string()))?,
+            ),
+
+            None | Some("off") => None,
+
+            Some(_) => {
+                return Err((3, "invalid QUANTXAU_FEATURES value".to_string()));
+            }
+        };
+
+        println!(
+            "Feature preparation: {:.3} ms",
+            prep_start.elapsed().as_secs_f64() * 1000.0,
+        );
+        let jobs = 256;
+        let configs = vec![cfg.clone(); jobs];
+
+        let execute = |bars: &[Bar], cfg: Config| {
+            let mut broker = SimBroker::new(bars, sc.clone());
+
+            broker.set_record_curve(false);
+
+            if let Some(features) = features.as_ref() {
+                broker.set_features(features);
+            }
+
+            run_one(broker, cfg, false, |broker, _ea| broker.equity())
+        };
+
+        // Serial baseline
+        let serial_configs = configs.clone();
+        let start = Instant::now();
+
+        let serial = serial_configs
+            .into_iter()
+            .map(|cfg| execute(&bars, cfg))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| (3, e))?;
+
+        let serial_time = start.elapsed();
+
+        println!("\n============ Batch Performance ============");
+        println!("Jobs: {jobs}");
+        println!("Bars per job: {}", bars.len());
+
+        println!("Serial: {:.3} ms", serial_time.as_secs_f64() * 1000.0,);
+
+        // Parallel execution
+        let max_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+
+        let mut thread_counts = vec![1, 2, 4, 8, 16, 32];
+
+        thread_counts.push(max_threads);
+        thread_counts.sort_unstable();
+        thread_counts.dedup();
+        thread_counts.retain(|&n| n <= max_threads);
+
+        for threads in thread_counts {
+            let pool = ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .map_err(|e| (3, e.to_string()))?;
+
+            let parallel_configs = configs.clone();
+
+            let start = Instant::now();
+
+            let parallel = run_batch(&pool, &bars, parallel_configs, &execute)
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| (3, e))?;
+
+            let elapsed = start.elapsed();
+
+            // Validate deterministic execution.
+            assert_eq!(serial, parallel);
+
+            let speedup = serial_time.as_secs_f64() / elapsed.as_secs_f64();
+
+            let efficiency = speedup / threads as f64 * 100.0;
+
+            let throughput = jobs as f64 / elapsed.as_secs_f64();
+
+            println!(
+                "{threads:>2} threads: {:>9.3} ms | \
+                 {:>6.2}x | {:>5.1}% efficiency | \
+                 {:>8.1} backtests/s",
+                elapsed.as_secs_f64() * 1000.0,
+                speedup,
+                efficiency,
+                throughput,
+            );
+        }
+
+        return Ok(());
+    }
+
+    let mut broker = SimBroker::new(&bars, sc);
 
     broker.set_record_curve(args.equity_csv.is_some());
 

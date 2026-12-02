@@ -1,3 +1,4 @@
+use crate::market_features::BarFeatures;
 use crate::types::{Bar, Time};
 
 #[derive(Debug, Clone)]
@@ -192,6 +193,10 @@ pub trait Broker {
     }
 
     fn closed_history(&self) -> Option<&[Bar]> {
+        None
+    }
+
+    fn closed_features(&self) -> Option<&[BarFeatures]> {
         None
     }
 }
