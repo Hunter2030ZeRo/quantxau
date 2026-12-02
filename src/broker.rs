@@ -186,6 +186,10 @@ pub trait Broker {
     fn pop_deal(&mut self) -> Option<Deal> {
         None
     }
+
+    fn closed_bars(&self, _count: i32) -> Option<&[Bar]> {
+        None
+    }
 }
 
 pub trait Calendar {

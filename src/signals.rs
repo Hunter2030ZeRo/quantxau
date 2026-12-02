@@ -43,7 +43,7 @@ pub struct SignalEngine {
     low: Vec<f64>,
     close: Vec<f64>,
     volume: Vec<f64>,
-    atr: Vec<f64>,
+    atr: f64,
     utc: Vec<Time>,
     server: Vec<Time>,
     n: usize,
@@ -66,11 +66,7 @@ impl SignalEngine {
     }
 
     pub fn last_atr(&self) -> f64 {
-        if self.n > 0 {
-            self.atr[self.n - 1]
-        } else {
-            0.0
-        }
+        if self.n > 0 { self.atr } else { 0.0 }
     }
 
     pub fn last_close(&self) -> f64 {
@@ -110,6 +106,12 @@ impl SignalEngine {
         self.utc.resize(count, 0);
         self.server.resize(count, 0);
 
+        let a = 2.0 / (f64::from(self.cfg.atr_period) + 1.0);
+        let decay = 1.0 - a;
+
+        let mut atr = 0.0;
+        let mut prev = &bars[0];
+
         for (i, b) in bars.iter().enumerate() {
             if !b.open.is_finite()
                 || !b.high.is_finite()
@@ -134,28 +136,26 @@ impl SignalEngine {
             self.volume[i] = b.tick_volume;
             self.server[i] = b.time;
             self.utc[i] = clock.server_to_utc(b.time);
+
+            let range = b.high - b.low;
+
+            if i == 0 {
+                atr = range;
+            } else {
+                let tr = range
+                    .max((b.high - prev.close).abs())
+                    .max((b.low - prev.close).abs());
+
+                atr = a * tr + decay * atr;
+            }
+
+            prev = b;
         }
 
+        self.atr = atr;
         self.n = count;
-        self.compute_atr();
 
         true
-    }
-
-    fn compute_atr(&mut self) {
-        self.atr.resize(self.n, 0.0);
-
-        let a = 2.0 / (f64::from(self.cfg.atr_period) + 1.0);
-
-        self.atr[0] = self.high[0] - self.low[0];
-
-        for i in 1..self.n {
-            let tr = (self.high[i] - self.low[i])
-                .max((self.high[i] - self.close[i - 1]).abs())
-                .max((self.low[i] - self.close[i - 1]).abs());
-
-            self.atr[i] = a * tr + (1.0 - a) * self.atr[i - 1];
-        }
     }
 
     fn ema(&self, period: i32) -> f64 {
@@ -314,7 +314,7 @@ impl SignalEngine {
 
     fn raw_direction(&self) -> (i32, f64) {
         let last = self.n - 1;
-        let atr = self.atr[last];
+        let atr = self.atr;
         let close = self.close[last];
 
         match self.cfg.family {
@@ -426,7 +426,7 @@ impl SignalEngine {
             return (0, 0.0);
         }
 
-        let atr = self.atr[self.n - 1];
+        let atr = self.atr;
 
         if !(atr > 0.0) || !atr.is_finite() {
             return (0, 0.0);

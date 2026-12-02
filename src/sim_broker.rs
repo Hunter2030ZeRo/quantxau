@@ -685,6 +685,17 @@ impl Broker for SimBroker {
             ..Default::default()
         }
     }
+
+    fn closed_bars(&self, count: i32) -> Option<&[Bar]> {
+        if count <= 0 {
+            return Some(&[]);
+        }
+
+        let end = self.cur;
+        let begin = end.saturating_sub(count as usize);
+
+        Some(&self.bars[begin..end])
+    }
 }
 
 #[cfg(test)]

@@ -265,6 +265,16 @@ impl XauScalp {
     fn load_closed_bars<B: Broker + ?Sized>(&mut self, broker: &B) -> bool {
         let need = self.signals.required_bars();
 
+        if let Some(bars) = broker.closed_bars(need) {
+            if bars.len() < need.min(300) as usize {
+                log_debug(format_args!("only {} M1 bars", bars.len(),));
+
+                return false;
+            }
+
+            return self.signals.load(bars, &self.clock);
+        }
+
         let got = broker.copy_closed_bars(need, &mut self.bar_buf);
 
         if got < need.min(300) {

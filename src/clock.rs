@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use crate::types::{Time, UtcMode};
 
 pub const MINUTE: Time = 60;
@@ -225,6 +227,8 @@ pub struct Clock {
     live_off: i32,
     live_known: bool,
     tester: bool,
+
+    dst_cache: Cell<Option<DstBounds>>,
 }
 
 impl Default for Clock {
@@ -235,6 +239,8 @@ impl Default for Clock {
             live_off: 0,
             live_known: false,
             tester: false,
+
+            dst_cache: Cell::new(None),
         }
     }
 }
@@ -271,6 +277,30 @@ impl Clock {
         utc >= start && utc < end
     }
 
+    #[inline]
+    fn us_dst_cached(&self, utc: Time) -> bool {
+        let bounds = match self.dst_cache.get() {
+            Some(b) if utc >= b.year_start && utc < b.year_end => b,
+            _ => {
+                let year = to_civil(utc).year;
+
+                let b = DstBounds {
+                    year_start: make_time(year, 1, 1, 0, 0, 0),
+                    year_end: make_time(year + 1, 1, 1, 0, 0, 0),
+
+                    dst_start: Self::nth_sunday(year, 3, 2) + 7 * HOUR,
+                    dst_end: Self::nth_sunday(year, 11, 1) + 6 * HOUR,
+                };
+
+                self.dst_cache.set(Some(b));
+
+                b
+            }
+        };
+
+        utc >= bounds.dst_start && utc < bounds.dst_end
+    }
+
     pub fn offset_for_server(&self, srv: Time) -> i32 {
         if self.mode == UtcMode::Fixed {
             return self.fixed_off;
@@ -280,10 +310,10 @@ impl Clock {
             return self.live_off;
         }
 
-        if Self::us_dst(srv - 3 * HOUR) {
-            10800
+        if self.us_dst_cached(srv - 3 * HOUR) {
+            (3 * HOUR) as i32
         } else {
-            7200
+            (2 * HOUR) as i32
         }
     }
 
@@ -300,7 +330,7 @@ impl Clock {
             return utc + i64::from(self.live_off);
         }
 
-        utc + if Self::us_dst(utc) {
+        utc + if self.us_dst_cached(utc) {
             3 * HOUR
         } else {
             2 * HOUR
@@ -315,6 +345,14 @@ impl Clock {
             f64::from(self.offset_for_server(now_srv)) / 3600.0,
         )
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DstBounds {
+    year_start: Time,
+    year_end: Time,
+    dst_start: Time,
+    dst_end: Time,
 }
 
 #[cfg(test)]
@@ -337,5 +375,24 @@ mod tests {
             clock.server_to_utc(summer),
             make_time(2024, 3, 10, 22, 0, 0)
         );
+    }
+
+    #[test]
+    fn cached_dst_matches_reference() {
+        let clock = Clock::default();
+
+        let times = [
+            make_time(2023, 12, 31, 23, 59, 59),
+            make_time(2024, 1, 1, 0, 0, 0),
+            make_time(2024, 3, 10, 6, 59, 59),
+            make_time(2024, 3, 10, 7, 0, 0),
+            make_time(2024, 11, 3, 5, 59, 59),
+            make_time(2024, 11, 3, 6, 0, 0),
+            make_time(2025, 1, 1, 0, 0, 0),
+        ];
+
+        for &utc in times.iter().chain(times.iter().rev()) {
+            assert_eq!(Clock::us_dst(utc), clock.us_dst_cached(utc),);
+        }
     }
 }
