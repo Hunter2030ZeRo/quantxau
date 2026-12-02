@@ -1,3 +1,5 @@
+use std::fmt::{self, Write as _};
+
 use crate::broker::{Broker, SymbolSpec};
 use crate::clock::{MINUTE, day_number, format_time};
 use crate::log::{log_error, log_warn};
@@ -126,34 +128,41 @@ impl RiskManager {
             self.peak = eq;
         }
 
-        if self.cfg.max_drawdown_percent > 0.0
+        let peak = self.peak;
+        let max_dd = self.cfg.max_drawdown_percent;
+
+        if !self.halted
+            && self.cfg.max_drawdown_percent > 0.0
             && self.peak > 0.0
             && eq <= self.peak * (1.0 - self.cfg.max_drawdown_percent / 100.0)
         {
-            self.halt(&format!(
+            self.halt(format_args!(
                 "drawdown from peak {:.2} exceeds {:.1}%",
-                self.peak, self.cfg.max_drawdown_percent,
+                peak, max_dd,
             ));
         }
 
-        if self.cfg.equity_floor > 0.0 && eq <= self.cfg.equity_floor {
-            self.halt(&format!(
+        let eq_floor = self.cfg.equity_floor;
+
+        if !self.halted && self.cfg.equity_floor > 0.0 && eq <= self.cfg.equity_floor {
+            self.halt(format_args!(
                 "equity {:.2} at or below floor {:.2}",
-                eq, self.cfg.equity_floor,
+                eq, eq_floor,
             ));
         }
     }
 
-    pub fn halt(&mut self, reason: &str) {
+    pub fn halt(&mut self, reason: impl fmt::Display) {
         if self.halted {
             return;
         }
 
         self.halted = true;
         self.halt_reason.clear();
-        self.halt_reason.push_str(reason);
 
-        log_error(format_args!("trading halted - {}", reason))
+        write!(&mut self.halt_reason, "{}", reason).expect("failed to format halt reason");
+
+        log_error(format_args!("trading halted - {}", self.halt_reason));
     }
 
     pub fn daily_loss_hit(&self, eq: f64) -> bool {

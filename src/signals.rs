@@ -1,6 +1,580 @@
+use std::collections::VecDeque;
+
 use crate::clock::{Clock, day_number, format_time, minute_of_day};
 use crate::log::log_warn;
 use crate::types::{Bar, Family, Mode, Time};
+
+#[derive(Debug)]
+enum SessionAccumulator {
+    Vwap {
+        pv: f64,
+        volume: f64,
+    },
+    Orb {
+        top: f64,
+        bottom: f64,
+        done: bool,
+        direction: i32,
+    },
+}
+
+impl SessionAccumulator {
+    fn new(family: Family) -> Option<Self> {
+        match family {
+            Family::Vwap => Some(Self::Vwap {
+                pv: 0.0,
+                volume: 0.0,
+            }),
+
+            Family::Orb => Some(Self::Orb {
+                top: -1e18,
+                bottom: 1e18,
+                done: false,
+                direction: 0,
+            }),
+
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn vwap_term(b: &Bar) -> (f64, f64) {
+        let v = if b.tick_volume > 0.0 {
+            b.tick_volume
+        } else {
+            1e-9
+        };
+
+        let pv = (b.high + b.low + b.close) / 3.0 * v;
+
+        (pv, v)
+    }
+
+    #[inline]
+    fn push(&mut self, b: &Bar, utc: Time, cfg: &SignalConfig) {
+        match self {
+            Self::Vwap { pv, volume } => {
+                let (p, v) = Self::vwap_term(b);
+
+                *pv += p;
+                *volume += v;
+            }
+
+            Self::Orb {
+                top,
+                bottom,
+                done,
+                direction,
+            } => {
+                *direction = 0;
+
+                let m = minute_of_day(utc);
+
+                let start = cfg.orb_start_minute_utc;
+                let range_end = start + cfg.orb_range_minutes;
+                let win_end = range_end + cfg.orb_window_minutes;
+
+                if m >= start && m < range_end {
+                    *top = (*top).max(b.high);
+                    *bottom = (*bottom).min(b.low);
+                } else if m >= range_end && m < win_end && !*done && *top > -1e17 {
+                    let dir = if b.close > *top {
+                        1
+                    } else if b.close < *bottom {
+                        -1
+                    } else {
+                        0
+                    };
+
+                    if dir != 0 {
+                        *done = true;
+                        *direction = dir;
+                    }
+                }
+            }
+        }
+    }
+
+    fn remove_vwap(&mut self, b: &Bar) {
+        if let Self::Vwap { pv, volume } = self {
+            let (p, v) = Self::vwap_term(b);
+
+            *pv -= p;
+            *volume -= v;
+        }
+    }
+
+    fn usable(&self) -> bool {
+        match self {
+            Self::Vwap { pv, volume } => pv.is_finite() && volume.is_finite() && *volume > 0.0,
+
+            Self::Orb { .. } => true,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct BreakoutWindow {
+    lookback: usize,
+    end: usize,
+
+    highs: VecDeque<usize>,
+    lows: VecDeque<usize>,
+}
+
+impl BreakoutWindow {
+    fn clear(&mut self) {
+        self.lookback = 0;
+        self.end = 0;
+
+        self.highs.clear();
+        self.lows.clear();
+    }
+
+    fn update(&mut self, history: &[Bar], lookback: usize) -> Option<(f64, f64)> {
+        if lookback == 0 {
+            return None;
+        }
+
+        // Exclude the latest closed bar
+        let end = history.len().checked_sub(1)?;
+        let start = end.checked_sub(lookback)?;
+
+        if self.lookback != lookback || self.end > end {
+            self.clear();
+            self.lookback = lookback;
+        }
+
+        // Remove expired candidates
+        while let Some(&i) = self.highs.front() {
+            if i >= start {
+                break;
+            }
+
+            self.highs.pop_front();
+        }
+
+        while let Some(&i) = self.lows.front() {
+            if i >= start {
+                break;
+            }
+
+            self.lows.pop_front();
+        }
+
+        // Process only newly available bars
+        for i in self.end.max(start)..end {
+            let b = &history[i];
+
+            while let Some(&j) = self.highs.back() {
+                if history[j].high > b.high {
+                    break;
+                }
+
+                self.highs.pop_back();
+            }
+
+            self.highs.push_back(i);
+
+            while let Some(&j) = self.lows.back() {
+                if history[j].low < b.low {
+                    break;
+                }
+
+                self.lows.pop_back();
+            }
+
+            self.lows.push_back(i);
+        }
+
+        self.end = end;
+
+        let top = history[*self.highs.front()?].high;
+        let bottom = history[*self.lows.front()?].low;
+
+        Some((top, bottom))
+    }
+}
+
+#[derive(Debug, Default)]
+struct StreakWindow {
+    width: usize,
+
+    start: usize,
+    end: usize,
+
+    direction: i32,
+    count: usize,
+}
+
+impl StreakWindow {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    #[inline]
+    fn step(prev: &Bar, curr: &Bar) -> i32 {
+        if curr.close > prev.close {
+            1
+        } else if curr.close < prev.close {
+            -1
+        } else {
+            0
+        }
+    }
+
+    fn update(&mut self, history: &[Bar], width: usize) -> i32 {
+        let end = history.len();
+
+        if end < 2 || width < 2 {
+            self.clear();
+            return 0;
+        }
+
+        let floor = end.saturating_sub(width);
+        let first = floor + 1;
+
+        // Reset on a changed window or discontinuous history.
+        if self.width != width || self.end > end || self.end <= first {
+            self.clear();
+
+            self.width = width;
+            self.start = first;
+            self.end = first;
+        }
+
+        // Process newly available price changes.
+        for i in self.end..end {
+            let dir = Self::step(&history[i - 1], &history[i]);
+
+            if dir == 0 {
+                continue;
+            }
+
+            if dir != self.direction {
+                self.direction = dir;
+                self.count = 1;
+                self.start = i;
+            } else {
+                self.count += 1;
+            }
+        }
+
+        // Remove expired changes from the current streak.
+        if self.start < first {
+            if self.count != 0 {
+                for i in self.start..first {
+                    if Self::step(&history[i - 1], &history[i]) != 0 {
+                        self.count -= 1;
+                    }
+                }
+            }
+
+            self.start = first;
+        }
+
+        if self.count == 0 {
+            self.direction = 0;
+            self.start = end;
+        }
+
+        self.end = end;
+
+        self.direction * self.count as i32
+    }
+}
+
+#[derive(Debug)]
+struct SessionWindow {
+    family: Family,
+    width: usize,
+
+    start: usize,
+    end: usize,
+    rebased_at: usize,
+
+    day: Time,
+    mapping: Option<i32>,
+
+    acc: SessionAccumulator,
+}
+
+impl SessionWindow {
+    fn rebuild(history: &[Bar], width: usize, cfg: &SignalConfig, clock: &Clock) -> Option<Self> {
+        if history.is_empty() || width == 0 {
+            return None;
+        }
+
+        let end = history.len();
+        let floor = end.saturating_sub(width);
+
+        let day = day_number(clock.server_to_utc(history[end - 1].time));
+
+        let mut start = end - 1;
+
+        while start > floor && day_number(clock.server_to_utc(history[start - 1].time)) == day {
+            start -= 1;
+        }
+
+        let mut acc = SessionAccumulator::new(cfg.family)?;
+
+        match cfg.family {
+            Family::Vwap => {
+                for b in history[start..end].iter().rev() {
+                    // VWAP does not use the UTC argument.
+                    acc.push(b, 0, cfg);
+                }
+            }
+
+            Family::Orb => {
+                for b in &history[start..end] {
+                    acc.push(b, clock.server_to_utc(b.time), cfg);
+                }
+            }
+
+            _ => return None,
+        }
+
+        if !acc.usable() {
+            return None;
+        }
+
+        Some(Self {
+            family: cfg.family,
+            width,
+
+            start,
+            end,
+            rebased_at: end,
+
+            day,
+            mapping: clock.server_offset_key(),
+
+            acc,
+        })
+    }
+
+    fn advance(
+        &mut self,
+        history: &[Bar],
+        floor: usize,
+        cfg: &SignalConfig,
+        clock: &Clock,
+    ) -> bool {
+        for i in self.end..history.len() {
+            let b = &history[i];
+
+            let utc = clock.server_to_utc(b.time);
+            let day = day_number(utc);
+
+            if day != self.day {
+                let Some(acc) = SessionAccumulator::new(self.family) else {
+                    return false;
+                };
+
+                self.day = day;
+                self.start = i;
+                self.rebased_at = i + 1;
+                self.acc = acc;
+            }
+
+            self.acc.push(b, utc, cfg);
+        }
+
+        self.end = history.len();
+
+        if self.start < floor {
+            if self.family == Family::Orb {
+                // Expiration may change the opening range
+                // and the first breakout.
+                return false;
+            }
+
+            for b in &history[self.start..floor] {
+                self.acc.remove_vwap(b);
+            }
+
+            self.start = floor;
+        }
+
+        self.acc.usable()
+    }
+
+    fn update(
+        old: Option<Self>,
+        history: &[Bar],
+        width: usize,
+        cfg: &SignalConfig,
+        clock: &Clock,
+    ) -> Option<Self> {
+        let end = history.len();
+        let floor = end.saturating_sub(width);
+
+        if let Some(mut state) = old {
+            if width > 0
+                && state.width == width
+                && state.family == cfg.family
+                && state.mapping == clock.server_offset_key()
+                && state.end > floor
+                && state.end <= end
+                && (cfg.family != Family::Vwap || end - state.rebased_at < width)
+                && state.advance(history, floor, cfg, clock)
+            {
+                return Some(state);
+            }
+        }
+
+        Self::rebuild(history, width, cfg, clock)
+    }
+}
+
+#[derive(Debug)]
+struct SmoothWindow<const ATR: bool> {
+    start: usize,
+    end: usize,
+    width: usize,
+    period: i32,
+    rebased_at: usize,
+
+    alpha: f64,
+    beta: f64,
+    tail: f64,
+
+    value: f64,
+}
+
+type AtrWindow = SmoothWindow<true>;
+type EmaWindow = SmoothWindow<false>;
+
+impl<const ATR: bool> SmoothWindow<ATR> {
+    #[inline]
+    fn seed(b: &Bar) -> f64 {
+        if ATR { b.high - b.low } else { b.close }
+    }
+
+    #[inline]
+    fn sample(prev: &Bar, b: &Bar) -> f64 {
+        if ATR {
+            (b.high - b.low)
+                .max((b.high - prev.close).abs())
+                .max((b.low - prev.close).abs())
+        } else {
+            b.close
+        }
+    }
+
+    #[inline]
+    fn valid_bar(b: &Bar) -> bool {
+        b.open.is_finite()
+            && b.high.is_finite()
+            && b.low.is_finite()
+            && b.close.is_finite()
+            && b.high >= b.low
+            && b.close >= 0.0
+    }
+
+    fn rebuild(history: &[Bar], width: usize, period: i32) -> Option<Self> {
+        if period <= 0 || width < 2 {
+            return None;
+        }
+
+        let end = history.len();
+        let start = end.saturating_sub(width);
+
+        if end - start < 2 {
+            return None;
+        }
+
+        let first = &history[start];
+
+        if !Self::valid_bar(first) {
+            return None;
+        }
+
+        let alpha = 2.0 / (f64::from(period) + 1.0);
+        let beta = 1.0 - alpha;
+
+        let mut value = Self::seed(first);
+
+        for i in start + 1..end {
+            let prev = &history[i - 1];
+            let b = &history[i];
+
+            if !Self::valid_bar(b) || b.time <= prev.time {
+                return None;
+            }
+
+            value = alpha * Self::sample(prev, b) + beta * value;
+        }
+
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+
+        Some(Self {
+            start,
+            end,
+            width,
+            period,
+            rebased_at: end,
+
+            alpha,
+            beta,
+            tail: beta.powi((width - 1) as i32),
+
+            value,
+        })
+    }
+
+    fn advance(&mut self, history: &[Bar]) -> bool {
+        while self.end < history.len() {
+            let i = self.end;
+
+            let prev = &history[i - 1];
+            let b = &history[i];
+
+            if !Self::valid_bar(b) || b.time <= prev.time {
+                return false;
+            }
+
+            self.value = self.alpha * Self::sample(prev, b) + self.beta * self.value;
+
+            if self.end - self.start == self.width {
+                let old = &history[self.start];
+                let next = &history[self.start + 1];
+
+                self.value += self.tail
+                    * (Self::seed(next)
+                        - self.beta * Self::seed(old)
+                        - self.alpha * Self::sample(old, next));
+                self.start += 1;
+            }
+
+            self.end += 1;
+
+            if !self.value.is_finite() || self.value < 0.0 {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    fn update(old: Option<Self>, history: &[Bar], width: usize, period: i32) -> Option<Self> {
+        if let Some(mut state) = old {
+            if state.width == width
+                && state.period == period
+                && state.end <= history.len()
+                && history.len() - state.rebased_at < width
+                && state.advance(history)
+            {
+                return Some(state);
+            }
+        }
+
+        Self::rebuild(history, width, period)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct SignalConfig {
@@ -51,14 +625,29 @@ pub struct SignalEngine {
     last_utc: Time,
 
     n: usize,
+    atr_window: Option<AtrWindow>,
+    ema_window: Option<EmaWindow>,
     rsi_window: Option<RsiWindow>,
+    session_window: Option<SessionWindow>,
+    breakout_window: BreakoutWindow,
+    streak_window: StreakWindow,
+
+    cached_raw: Option<(i32, f64)>,
 }
 
 impl SignalEngine {
     pub fn configure(&mut self, cfg: &SignalConfig) {
         self.cfg = *cfg;
         self.n = 0;
+
+        self.atr_window = None;
+        self.ema_window = None;
         self.rsi_window = None;
+        self.session_window = None;
+        self.breakout_window.clear();
+        self.streak_window.clear();
+
+        self.cached_raw = None;
     }
 
     pub fn config(&self) -> &SignalConfig {
@@ -94,7 +683,13 @@ impl SignalEngine {
 
     pub fn load(&mut self, bars: &[Bar], clock: &Clock) -> bool {
         self.n = 0;
+
+        self.atr_window = None;
+        self.ema_window = None;
         self.rsi_window = None;
+        self.session_window = None;
+
+        self.cached_raw = None;
 
         let count = bars.len();
 
@@ -272,7 +867,7 @@ impl SignalEngine {
         let today = day_number(self.utc[last]);
 
         let mut pv = 0.0;
-        let volume = 0.0;
+        let mut volume = 0.0;
 
         for i in (0..self.n).rev() {
             if day_number(self.utc[i]) != today {
@@ -286,6 +881,8 @@ impl SignalEngine {
             };
 
             pv += (self.high[i] + self.low[i] + self.close[i]) / 3.0 * v;
+
+            volume += v;
         }
 
         if volume > 0.0 {
@@ -353,18 +950,8 @@ impl SignalEngine {
     }
 
     fn raw_direction(&self) -> (i32, f64) {
-        if let Some(state) = &self.rsi_window {
-            let value = state.value();
-
-            let dir = if value > 100.0 - self.cfg.rsi_low {
-                1
-            } else if value < self.cfg.rsi_low {
-                -1
-            } else {
-                0
-            };
-
-            return (dir, value);
+        if let Some(raw) = self.cached_raw {
+            return raw;
         }
 
         let last = self.n - 1;
@@ -518,50 +1105,224 @@ impl SignalEngine {
         )
     }
 
-    pub(crate) fn load_rsi_history(&mut self, history: &[Bar], clock: &Clock) -> bool {
+    pub(crate) fn load_history(&mut self, history: &[Bar], clock: &Clock) -> bool {
         let width = self.required_bars() as usize;
         let end = history.len();
         let start = end.saturating_sub(width);
 
         let window = &history[start..end];
 
-        if self.cfg.family != Family::Rsi
-            || self.cfg.rsi_period < 2
-            || window.len() <= self.cfg.rsi_period as usize + 1
-        {
+        self.n = 0;
+        self.cached_raw = None;
+
+        if window.len() < 2 {
             return self.load(window, clock);
         }
 
-        let mut state = self
-            .rsi_window
-            .take()
-            .filter(|s| s.width == width && s.end <= end && end - s.rebased_at < width);
-
-        if let Some(s) = state.as_mut() {
-            if !s.advance(history) {
-                state = None;
-            }
-        }
-
-        let Some(state) = state.or_else(|| RsiWindow::rebuild(history, width, &self.cfg)) else {
+        let Some(atr) =
+            AtrWindow::update(self.atr_window.take(), history, width, self.cfg.atr_period)
+        else {
             return self.load(window, clock);
         };
 
-        let last = &history[end - 1];
+        let a = atr.value;
+        let last = &window[window.len() - 1];
+        let last_utc = clock.server_to_utc(last.time);
+
+        let raw = if a <= 0.0 {
+            (0, 0.0)
+        } else {
+            match self.cfg.family {
+                Family::Rsi => {
+                    if self.cfg.rsi_period < 2 || window.len() <= self.cfg.rsi_period as usize + 1 {
+                        return self.load(window, clock);
+                    }
+
+                    let mut state = self
+                        .rsi_window
+                        .take()
+                        .filter(|s| s.width == width && s.end <= end && end - s.rebased_at < width);
+
+                    if let Some(s) = state.as_mut() {
+                        if !s.advance(history) {
+                            state = None;
+                        }
+                    }
+
+                    let Some(state) =
+                        state.or_else(|| RsiWindow::rebuild(history, width, &self.cfg))
+                    else {
+                        return self.load(window, clock);
+                    };
+
+                    let value = state.value();
+
+                    self.rsi_window = Some(state);
+
+                    let dir = if value > 100.0 - self.cfg.rsi_low {
+                        1
+                    } else if value < self.cfg.rsi_low {
+                        -1
+                    } else {
+                        0
+                    };
+
+                    (dir, value)
+                }
+
+                Family::ZScore => {
+                    let Some(ema) = EmaWindow::update(
+                        self.ema_window.take(),
+                        history,
+                        width,
+                        self.cfg.lookback,
+                    ) else {
+                        return self.load(window, clock);
+                    };
+
+                    let value = (last.close - ema.value) / a;
+
+                    self.ema_window = Some(ema);
+
+                    (self.cross(value), value)
+                }
+
+                Family::Impulse => {
+                    let value = (last.close - last.open) / a;
+
+                    (self.cross(value), value)
+                }
+
+                Family::Momentum => {
+                    let n = self.cfg.lookback as usize;
+                    let i = window.len() - 1;
+
+                    if let Some(j) = i.checked_sub(n) {
+                        let value = (last.close - window[j].close) / a;
+
+                        (self.cross(value), value)
+                    } else {
+                        (0, 0.0)
+                    }
+                }
+
+                Family::Hour => {
+                    let m = minute_of_day(last_utc);
+                    let next_hour = (m / 60 + 1) % 24;
+
+                    let dir = if m % 60 == 59 && next_hour == self.cfg.entry_hour_utc {
+                        1
+                    } else {
+                        0
+                    };
+
+                    (dir, f64::from(m))
+                }
+
+                Family::Breakout => {
+                    let n = self.cfg.lookback as usize;
+
+                    if n == 0 || n >= window.len() {
+                        (0, 0.0)
+                    } else if let Some((top, bottom)) = self.breakout_window.update(history, n) {
+                        if last.close > top {
+                            (1, (last.close - top) / a)
+                        } else if last.close < bottom {
+                            (-1, (last.close - bottom) / a)
+                        } else {
+                            (0, 0.0)
+                        }
+                    } else {
+                        (0, 0.0)
+                    }
+                }
+
+                Family::Streak => {
+                    let streak = self.streak_window.update(history, width);
+
+                    let dir = if streak >= self.cfg.lookback {
+                        1
+                    } else if streak <= -self.cfg.lookback {
+                        -1
+                    } else {
+                        0
+                    };
+
+                    (dir, f64::from(streak))
+                }
+
+                Family::Orb | Family::Vwap => {
+                    let Some(state) = SessionWindow::update(
+                        self.session_window.take(),
+                        history,
+                        width,
+                        &self.cfg,
+                        clock,
+                    ) else {
+                        return self.load(window, clock);
+                    };
+
+                    let raw = match &state.acc {
+                        SessionAccumulator::Vwap { pv, volume } => {
+                            let vwap = *pv / *volume;
+                            let value = (last.close - vwap) / a;
+
+                            (self.cross(value), value)
+                        }
+
+                        SessionAccumulator::Orb { direction, .. } => {
+                            (*direction, f64::from(*direction))
+                        }
+                    };
+
+                    self.session_window = Some(state);
+
+                    raw
+                }
+            }
+        };
 
         self.last_open = last.open;
         self.last_server = last.time;
-        self.last_utc = clock.server_to_utc(last.time);
+        self.last_utc = last_utc;
 
         self.close.clear();
         self.close.push(last.close);
 
-        self.atr = state.atr;
-        self.n = end - start;
+        self.atr = a;
+        self.n = window.len();
 
-        self.rsi_window = Some(state);
+        self.atr_window = Some(atr);
+        self.cached_raw = Some(raw);
 
         true
+    }
+
+    fn history_streak(bars: &[Bar]) -> i32 {
+        let mut sign = 0;
+        let mut count = 0;
+
+        for pair in bars.windows(2).rev() {
+            let prev = pair[0].close;
+            let curr = pair[1].close;
+
+            let dir = if curr > prev {
+                1
+            } else if curr < prev {
+                -1
+            } else {
+                continue;
+            };
+
+            if sign != 0 && sign != dir {
+                break;
+            }
+
+            sign = dir;
+            count += dir;
+        }
+
+        count
     }
 }
 
@@ -572,13 +1333,8 @@ struct RsiWindow {
     width: usize,
     period: usize,
     rebased_at: usize,
-
-    alpha: f64,
-    beta: f64,
-    atr_tail: f64,
     rsi_tail: f64,
 
-    atr: f64,
     gain: f64,
     loss: f64,
 
@@ -620,14 +1376,14 @@ impl RsiWindow {
     }
 
     fn usable(&self) -> bool {
-        self.atr.is_finite()
-            && self.atr >= 0.0
-            && self.gain.is_finite()
+        self.gain.is_finite()
             && self.gain >= 0.0
             && self.loss.is_finite()
             && self.loss >= 0.0
             && self.seed_gain.is_finite()
+            && self.seed_gain >= 0.0
             && self.seed_loss.is_finite()
+            && self.seed_loss >= 0.0
     }
 
     fn rebuild(history: &[Bar], width: usize, cfg: &SignalConfig) -> Option<Self> {
@@ -661,13 +1417,8 @@ impl RsiWindow {
             period,
             rebased_at: end,
 
-            alpha,
-            beta,
-            atr_tail: beta.powi((width - 1) as i32),
-
             rsi_tail: ((pf - 1.0) / pf).powi((width - 1 - period) as i32),
 
-            atr: Self::range(first),
             gain: 0.0,
             loss: 0.0,
 
@@ -687,8 +1438,6 @@ impl RsiWindow {
             }
 
             let tr = Self::true_range(prev, b);
-
-            state.atr = alpha * tr + beta * state.atr;
 
             let (up, down) = Self::changes(prev, b);
 
@@ -726,7 +1475,6 @@ impl RsiWindow {
             let tr = Self::true_range(prev, b);
             let (up, down) = Self::changes(prev, b);
 
-            self.atr = self.alpha * tr + self.beta * self.atr;
             self.gain = (self.gain * (pf - 1.0) + up) / pf;
             self.loss = (self.loss * (pf - 1.0) + down) / pf;
 
@@ -739,12 +1487,6 @@ impl RsiWindow {
 
                 let old = &history[s];
                 let next = &history[s + 1];
-
-                // Correct the ATR init
-                self.atr += self.atr_tail
-                    * (Self::range(next)
-                        - self.beta * Self::range(old)
-                        - self.alpha * Self::true_range(old, next));
 
                 let (old_up, old_down) = Self::changes(old, next);
 
@@ -927,7 +1669,7 @@ mod tests {
 
             assert!(reference.load(&bars[start..end], &clock,));
 
-            assert!(incremental.load_rsi_history(history, &clock,));
+            assert!(incremental.load_history(history, &clock,));
 
             let (ref_dir, ref_value) = reference.direction();
             let (inc_dir, inc_value) = incremental.direction();
@@ -951,6 +1693,255 @@ mod tests {
             assert_eq!(reference.last_close(), incremental.last_close(),);
 
             assert_eq!(reference.last_utc(), incremental.last_utc(),);
+        }
+    }
+
+    #[test]
+    fn history_matches_reference() {
+        use crate::data::synthetic_bars;
+
+        let bars = synthetic_bars(4, 42, 2000.0);
+        let clock = Clock::default();
+
+        let families = [
+            Family::Breakout,
+            Family::ZScore,
+            Family::Impulse,
+            Family::Rsi,
+            Family::Streak,
+            Family::Orb,
+            Family::Vwap,
+            Family::Momentum,
+            Family::Hour,
+        ];
+
+        for family in families {
+            let cfg = SignalConfig {
+                family,
+                ..Default::default()
+            };
+
+            let mut reference = SignalEngine::default();
+            let mut optimized = SignalEngine::default();
+
+            reference.configure(&cfg);
+            optimized.configure(&cfg);
+
+            let width = reference.required_bars() as usize;
+
+            for end in (300..=bars.len()).step_by(7) {
+                let start = end.saturating_sub(width);
+
+                assert!(reference.load(&bars[start..end], &clock,));
+
+                assert!(optimized.load_history(&bars[..end], &clock,));
+
+                let (rd, rv) = reference.direction();
+                let (od, ov) = optimized.direction();
+
+                if family == Family::Vwap && rd != od {
+                    dbg!(
+                        end,
+                        rd,
+                        od,
+                        rv,
+                        ov,
+                        reference.last_atr(),
+                        optimized.last_atr(),
+                        reference.last_close(),
+                        optimized.last_close(),
+                        reference.session_vwap(),
+                        reference.cfg.threshold,
+                        &optimized.session_window,
+                    );
+                }
+
+                assert_eq!(rd, od, "{family:?}: direction at {end}");
+
+                assert!(
+                    (rv - ov).abs() < 1e-8,
+                    "{family:?}: value at {end}: {rv} != {ov}"
+                );
+
+                assert!(
+                    (reference.last_atr() - optimized.last_atr()).abs() < 1e-9,
+                    "{family:?}: ATR at {end}"
+                );
+
+                assert_eq!(reference.last_close(), optimized.last_close(),);
+
+                assert_eq!(reference.last_utc(), optimized.last_utc(),);
+            }
+        }
+    }
+
+    #[test]
+    fn session_window_expiration() {
+        use crate::clock::make_time;
+        use crate::types::UtcMode;
+
+        let start = make_time(2024, 1, 2, 0, 0, 0);
+
+        // Deliberately dense data to test session truncation.
+        let bars: Vec<Bar> = (0..2200)
+            .map(|i| {
+                let close = if i == 0 {
+                    2020.0
+                } else if i >= 1600 {
+                    2001.0
+                } else {
+                    2000.0
+                };
+
+                Bar {
+                    time: start + i as Time,
+                    open: close,
+                    high: close + 0.1,
+                    low: close - 0.1,
+                    close,
+                    tick_volume: if i % 7 == 0 { 0.0 } else { 100.0 },
+                    spread_points: 25,
+                }
+            })
+            .collect();
+
+        for family in [Family::Orb, Family::Vwap] {
+            let cfg = SignalConfig {
+                family,
+                ..Default::default()
+            };
+
+            let mut clock = Clock::default();
+
+            let mut reference = SignalEngine::default();
+            let mut optimized = SignalEngine::default();
+
+            reference.configure(&cfg);
+            optimized.configure(&cfg);
+
+            let width = reference.required_bars() as usize;
+
+            for (end, offset) in [
+                (300_usize, 0.0),
+                (900, 0.0),
+                (1599, 0.0),
+                (1600, 0.0),
+                (1601, 0.0),
+                (1602, 0.0),
+                (1800, 0.0),
+                (2200, 0.0),
+                (2200, 1.0),
+                (2200, 0.0),
+            ] {
+                clock.configure(UtcMode::Fixed, offset, true);
+
+                let first = end.saturating_sub(width);
+
+                assert!(reference.load(&bars[first..end], &clock,));
+
+                assert!(optimized.load_history(&bars[..end], &clock,));
+
+                // Ensure the optimized path is active.
+                assert!(optimized.session_window.is_some());
+
+                let (rd, rv) = reference.direction();
+                let (od, ov) = optimized.direction();
+
+                if family == Family::Vwap && rd != od {
+                    dbg!(
+                        end,
+                        rd,
+                        od,
+                        rv,
+                        ov,
+                        reference.last_atr(),
+                        optimized.last_atr(),
+                        reference.last_close(),
+                        optimized.last_close(),
+                        reference.session_vwap(),
+                        reference.cfg.threshold,
+                        &optimized.session_window,
+                    );
+                }
+
+                assert_eq!(rd, od, "{family:?}: direction at {end}");
+
+                assert!((rv - ov).abs() < 1e-8, "{family:?}: {rv} != {ov} at {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn rolling_windows_match_reference() {
+        let prices = [
+            5.0, 5.0, 6.0, 7.0, 7.0, 7.0, 8.0, 8.0, 6.0, 6.0, 5.0, 5.0, 7.0, 7.0, 8.0, 8.0,
+        ];
+
+        let bars: Vec<Bar> = prices
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| Bar {
+                time: i as Time * 60,
+                open: p,
+                high: p + 0.5,
+                low: p - 0.5,
+                close: p,
+                tick_volume: 100.0,
+                spread_points: 25,
+            })
+            .collect();
+
+        let mut breakout = BreakoutWindow::default();
+        let mut streak = StreakWindow::default();
+
+        for width in [2_usize, 3, 5, 7, 16] {
+            for end in [2_usize, 3, 3, 4, 6, 7, 10, 12, 16, 5, 12, 16] {
+                let history = &bars[..end];
+                let floor = end.saturating_sub(width);
+                let window = &history[floor..];
+
+                // Reference breakout.
+                let n = width - 1;
+
+                let expected_range = if n < window.len() {
+                    let prior = &history[end - 1 - n..end - 1];
+
+                    let mut top = f64::NEG_INFINITY;
+                    let mut bottom = f64::INFINITY;
+
+                    for b in prior {
+                        top = top.max(b.high);
+                        bottom = bottom.min(b.low);
+                    }
+
+                    Some((top, bottom))
+                } else {
+                    None
+                };
+
+                assert_eq!(
+                    breakout.update(history, n),
+                    expected_range,
+                    "breakout: width={width}, end={end}"
+                );
+
+                // Reference streak.
+                let mut expected_streak = 0_i32;
+
+                for pair in window.windows(2) {
+                    if pair[1].close > pair[0].close {
+                        expected_streak = expected_streak.max(0) + 1;
+                    } else if pair[1].close < pair[0].close {
+                        expected_streak = expected_streak.min(0) - 1;
+                    }
+                }
+
+                assert_eq!(
+                    streak.update(history, width),
+                    expected_streak,
+                    "streak: width={width}, end={end}"
+                );
+            }
         }
     }
 }

@@ -345,6 +345,16 @@ impl Clock {
             f64::from(self.offset_for_server(now_srv)) / 3600.0,
         )
     }
+
+    pub(crate) fn server_offset_key(&self) -> Option<i32> {
+        if self.mode == UtcMode::Fixed {
+            Some(self.fixed_off)
+        } else if self.mode == UtcMode::AutoLive && !self.tester && self.live_known {
+            Some(self.live_off)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
