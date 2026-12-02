@@ -38,20 +38,25 @@ impl Default for SignalConfig {
 #[derive(Debug, Default)]
 pub struct SignalEngine {
     cfg: SignalConfig,
-    open: Vec<f64>,
+
     high: Vec<f64>,
     low: Vec<f64>,
     close: Vec<f64>,
     volume: Vec<f64>,
     atr: f64,
     utc: Vec<Time>,
-    server: Vec<Time>,
+
+    last_open: f64,
+    last_server: Time,
+    last_utc: Time,
+
     n: usize,
 }
 
 impl SignalEngine {
     pub fn configure(&mut self, cfg: &SignalConfig) {
         self.cfg = *cfg;
+        self.n = 0;
     }
 
     pub fn config(&self) -> &SignalConfig {
@@ -78,15 +83,11 @@ impl SignalEngine {
     }
 
     pub fn last_utc(&self) -> Time {
-        if self.n > 0 { self.utc[self.n - 1] } else { 0 }
+        if self.n > 0 { self.last_utc } else { 0 }
     }
 
     pub fn last_server(&self) -> Time {
-        if self.n > 0 {
-            self.server[self.n - 1]
-        } else {
-            0
-        }
+        if self.n > 0 { self.last_server } else { 0 }
     }
 
     pub fn load(&mut self, bars: &[Bar], clock: &Clock) -> bool {
@@ -98,13 +99,36 @@ impl SignalEngine {
             return false;
         }
 
-        self.open.resize(count, 0.0);
-        self.high.resize(count, 0.0);
-        self.low.resize(count, 0.0);
+        let need_hl = matches!(
+            self.cfg.family,
+            Family::Breakout | Family::Orb | Family::Vwap
+        );
+
+        let need_volume = self.cfg.family == Family::Vwap;
+
+        let need_utc = matches!(self.cfg.family, Family::Orb | Family::Vwap);
+
         self.close.resize(count, 0.0);
-        self.volume.resize(count, 0.0);
-        self.utc.resize(count, 0);
-        self.server.resize(count, 0);
+
+        if need_hl {
+            self.high.resize(count, 0.0);
+            self.low.resize(count, 0.0);
+        } else {
+            self.high.clear();
+            self.low.clear();
+        }
+
+        if need_volume {
+            self.volume.resize(count, 0.0);
+        } else {
+            self.volume.clear();
+        }
+
+        if need_utc {
+            self.utc.resize(count, 0);
+        } else {
+            self.utc.clear();
+        }
 
         let a = 2.0 / (f64::from(self.cfg.atr_period) + 1.0);
         let decay = 1.0 - a;
@@ -119,7 +143,7 @@ impl SignalEngine {
                 || !b.close.is_finite()
                 || b.high < b.low
                 || b.close <= 0.0
-                || (i > 0 && b.time <= bars[i - 1].time)
+                || (i > 0 && b.time <= prev.time)
             {
                 log_warn(format_args!(
                     "signal load: bad bar at {}, skipping this cycle",
@@ -129,13 +153,20 @@ impl SignalEngine {
                 return false;
             }
 
-            self.open[i] = b.open;
-            self.high[i] = b.high;
-            self.low[i] = b.low;
             self.close[i] = b.close;
-            self.volume[i] = b.tick_volume;
-            self.server[i] = b.time;
-            self.utc[i] = clock.server_to_utc(b.time);
+
+            if need_hl {
+                self.high[i] = b.high;
+                self.low[i] = b.low;
+            }
+
+            if need_volume {
+                self.volume[i] = b.tick_volume;
+            }
+
+            if need_utc {
+                self.utc[i] = clock.server_to_utc(b.time);
+            }
 
             let range = b.high - b.low;
 
@@ -151,6 +182,17 @@ impl SignalEngine {
 
             prev = b;
         }
+
+        let last = &bars[count - 1];
+
+        self.last_open = last.open;
+        self.last_server = last.time;
+
+        self.last_utc = if need_utc {
+            self.utc[count - 1]
+        } else {
+            clock.server_to_utc(last.time)
+        };
 
         self.atr = atr;
         self.n = count;
@@ -344,7 +386,7 @@ impl SignalEngine {
             }
 
             Family::Impulse => {
-                let value = (close - self.open[last]) / atr;
+                let value = (close - self.last_open) / atr;
 
                 (self.cross(value), value)
             }
@@ -402,7 +444,7 @@ impl SignalEngine {
             }
 
             Family::Hour => {
-                let m = minute_of_day(self.utc[last]);
+                let m = minute_of_day(self.last_utc);
                 let next_hour = (m / 60 + 1) % 24;
 
                 let dir = if m % 60 == 59 && next_hour == self.cfg.entry_hour_utc {
