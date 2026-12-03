@@ -1,5 +1,6 @@
 #![cfg_attr(feature = "portable-simd", feature(portable_simd))]
 
+pub mod async_io;
 pub mod broker;
 pub mod clock;
 pub mod config;

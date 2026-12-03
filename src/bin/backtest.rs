@@ -294,6 +294,8 @@ fn run_one<'a, R>(
     ea.process_deals(&mut broker);
     ea.deinit();
 
+    ea.journal().finish().map_err(|e| e.to_string())?;
+
     Ok(summarize(&broker, &ea))
 }
 
@@ -418,6 +420,15 @@ fn run(args: Args) -> Result<(), (u8, String)> {
     let log_signals = cfg.log_signals;
 
     if std::env::var_os("QUANTXAU_BATCH").is_some() {
+        if log_trades || log_signals || log_enabled {
+            return Err((
+                2,
+                "batch mode requires LogTrades=false, \
+                 LogSignals=false and --log off"
+                    .to_string(),
+            ));
+        }
+
         let prep_start = Instant::now();
 
         let features = match std::env::var("QUANTXAU_FEATURES").ok().as_deref() {
@@ -617,6 +628,8 @@ fn run(args: Args) -> Result<(), (u8, String)> {
     ea.process_deals(&mut broker);
     ea.deinit();
 
+    ea.journal().finish().map_err(|e| (1, e.to_string()))?;
+
     set_log_prefix("");
 
     print_report(&broker, &ea, args.balance, log_trades, log_signals);
@@ -761,6 +774,30 @@ fn write_equity_curve(broker: &SimBroker, path: &str) -> std::io::Result<()> {
     writer.flush()
 }
 
+fn run_entry(args: Args) -> Result<(), (u8, String)> {
+    if env::var_os("QUANTXAU_ASYNC_IO").is_none() {
+        return run(args);
+    }
+
+    #[cfg(feature = "async-io")]
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(|e| (3, e.to_string()))?;
+
+        runtime.block_on(async {
+            tokio::task::spawn_blocking(move || run(args))
+                .await
+                .map_err(|e| (3, e.to_string()))?
+        })
+    }
+
+    #[cfg(not(feature = "async-io"))]
+    {
+        Err((2, "async I/O is disabled in this build".into()))
+    }
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(Some(args)) => args,
@@ -778,7 +815,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match run(args) {
+    match run_entry(args) {
         Ok(()) => ExitCode::SUCCESS,
 
         Err((code, message)) => {

@@ -1,7 +1,8 @@
-use std::fmt::format;
+use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io;
 
+use crate::async_io::CsvSink;
 use crate::broker::{Deal, DealEntry, DealReason};
 use crate::clock::format_time;
 use crate::log::log_warn;
@@ -13,6 +14,10 @@ pub struct Journal {
     sig_file: String,
     trade_on: bool,
     sig_on: bool,
+
+    trade_sink: RefCell<Option<CsvSink>>,
+    sig_sink: RefCell<Option<CsvSink>>,
+    write_error: RefCell<Option<io::Error>>,
 }
 
 impl Default for Journal {
@@ -22,6 +27,10 @@ impl Default for Journal {
             sig_file: String::new(),
             trade_on: true,
             sig_on: false,
+
+            trade_sink: RefCell::new(None),
+            sig_sink: RefCell::new(None),
+            write_error: RefCell::new(None),
         }
     }
 }
@@ -46,6 +55,9 @@ impl Journal {
         signals: bool,
         truncate: bool,
     ) {
+        if let Err(e) = self.finish() {
+            log_warn(format_args!("cannot finish journal: {}", e));
+        }
         let mode = if tester { "tester" } else { "live" };
 
         let sep = if !dir.is_empty() && !dir.ends_with('/') && !dir.ends_with('\\') {
@@ -81,28 +93,36 @@ impl Journal {
         &self.sig_file
     }
 
-    fn append(file: &str, header: &str, line: &str) -> bool {
-        let mut out = match OpenOptions::new().create(true).append(true).open(file) {
-            Ok(out) => out,
-            Err(_) => {
-                log_warn(format_args!("cannot open {}", file));
-                return false;
-            }
-        };
+    fn append(&self, sink: &RefCell<Option<CsvSink>>, file: &str, header: &str, line: String) {
+        let result = (|| -> io::Result<()> {
+            let mut slot = sink.borrow_mut();
 
-        let empty = match out.metadata() {
-            Ok(meta) => meta.len() == 0,
-            Err(_) => {
-                log_warn(format_args!("cannot read metadata of {}", file));
-                return false;
-            }
-        };
+            if slot.is_none() {
+                let out = OpenOptions::new().create(true).append(true).open(file)?;
 
-        if empty && write!(out, "{}\r\n", header).is_err() {
-            return false;
+                let empty = out.metadata()?.len() == 0;
+
+                let mut writer = CsvSink::new(out);
+
+                if empty {
+                    writer.write_row(header.to_owned())?;
+                }
+
+                *slot = Some(writer);
+            }
+
+            slot.as_mut().unwrap().write_row(line)
+        })();
+
+        if let Err(e) = result {
+            log_warn(format_args!("cannot write {}: {}", file, e));
+
+            let mut error = self.write_error.borrow_mut();
+
+            if error.is_none() {
+                *error = Some(e);
+            }
         }
-
-        write!(out, "{}\r\n", line).is_ok()
     }
 
     pub fn signal(&self, s: &SignalInfo, action: &str) {
@@ -122,10 +142,11 @@ impl Journal {
             csv_safe(action),
         );
 
-        Self::append(
+        self.append(
+            &self.sig_sink,
             &self.sig_file,
             "bar_server,bar_utc,direction,close,atr,value,blocked_by,action",
-            &line,
+            line,
         );
     }
 
@@ -167,14 +188,40 @@ impl Journal {
             csv_safe(&d.comment),
         );
 
-        Self::append(
+        self.append(
+            &self.trade_sink,
             &self.trade_file,
             concat!(
                 "time_server,deal,position,side,entry,volume,",
                 "price,profit,commission,swap,reason,comment"
             ),
-            &line,
+            line,
         );
+    }
+
+    pub fn finish(&self) -> io::Result<()> {
+        let trades = self
+            .trade_sink
+            .borrow_mut()
+            .take()
+            .map(CsvSink::finish)
+            .transpose();
+
+        let signals = self
+            .sig_sink
+            .borrow_mut()
+            .take()
+            .map(CsvSink::finish)
+            .transpose();
+
+        if let Some(e) = self.write_error.borrow_mut().take() {
+            return Err(e);
+        }
+
+        trades?;
+        signals?;
+
+        Ok(())
     }
 }
 
@@ -209,6 +256,8 @@ mod tests {
 
         journal.signal(&s, "x");
         journal.signal(&s, "y");
+
+        journal.finish().unwrap();
 
         let content = fs::read_to_string(journal.signal_file()).unwrap();
 
