@@ -7,6 +7,7 @@ use crate::log::{log_debug, log_info, log_warn};
 use crate::news::NewsFilter;
 use crate::risk::RiskManager;
 use crate::signals::SignalEngine;
+use crate::smooth_bank::SmoothKey;
 use crate::types::{Bar, Family, NewsSource, SignalInfo, Time, UtcMode};
 
 pub struct XauScalp {
@@ -36,6 +37,13 @@ pub struct XauScalp {
     sig_blocked: i32,
 
     bar_buf: Vec<Bar>,
+}
+
+pub fn is_xau_symbol(sym: &str) -> bool {
+    let bytes = sym.as_bytes();
+
+    bytes.windows(3).any(|w| w.eq_ignore_ascii_case(b"XAU"))
+        || bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"GOLD"))
 }
 
 impl XauScalp {
@@ -72,16 +80,7 @@ impl XauScalp {
             bar_buf: Vec::new(),
         }
     }
-}
 
-pub fn is_xau_symbol(sym: &str) -> bool {
-    let bytes = sym.as_bytes();
-
-    bytes.windows(3).any(|w| w.eq_ignore_ascii_case(b"XAU"))
-        || bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"GOLD"))
-}
-
-impl XauScalp {
     pub fn init<B: Broker + ?Sized>(&mut self, broker: &B) -> Result<(), String> {
         validate_config(&self.cfg).map_err(|e| format!("bad input - {}", e))?;
 
@@ -272,9 +271,10 @@ impl XauScalp {
                 return false;
             }
 
-            return self.signals.load_history_with_features(
+            return self.signals.load_history_prepared(
                 history,
                 broker.closed_features(),
+                broker.closed_smooth(),
                 &self.clock,
             );
         }
@@ -601,6 +601,10 @@ impl XauScalp {
                 ""
             },
         )
+    }
+
+    pub fn smooth_keys(&self) -> (SmoothKey, Option<SmoothKey>, Option<SmoothKey>) {
+        self.signals.smooth_keys()
     }
 }
 

@@ -15,8 +15,9 @@ use quantxau::data::{LoadReport, load_bars_csv, synthetic_bars};
 use quantxau::log::{LogLevel, log_error, log_info, log_warn, set_log_level, set_log_prefix};
 use quantxau::market_features::MarketFeatures;
 use quantxau::sim_broker::{SimBroker, SimConfig};
+use quantxau::smooth_bank::SmoothBank;
 use quantxau::strategy::XauScalp;
-use quantxau::types::{Bar, Time};
+use quantxau::types::{Bar, Family, Time};
 
 struct Args {
     data_path: Option<String>,
@@ -209,15 +210,74 @@ fn parse_args() -> Result<Option<Args>, String> {
     Ok(Some(result))
 }
 
-fn run_one<R>(
-    mut broker: SimBroker<'_>,
+fn make_grid(base: &Config) -> Result<Vec<Config>, String> {
+    const ATR_PERIODS: [i32; 4] = [14, 30, 45, 60];
+
+    let (periods, thresholds) = match base.signal.family {
+        Family::Rsi => (
+            [5, 7, 9, 11, 14, 18, 21, 28],
+            [5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0],
+        ),
+
+        Family::ZScore => (
+            [5, 7, 10, 14, 20, 30, 45, 60],
+            [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0],
+        ),
+
+        _ => {
+            return Err("grid requires RSI or ZScore".to_string());
+        }
+    };
+
+    let mut configs = Vec::with_capacity(256);
+
+    for atr_period in ATR_PERIODS {
+        for period in periods {
+            for threshold in thresholds {
+                let mut cfg = base.clone();
+
+                cfg.signal.atr_period = atr_period;
+
+                match cfg.signal.family {
+                    Family::Rsi => {
+                        cfg.signal.rsi_period = period;
+                        cfg.signal.rsi_low = threshold;
+                        cfg.signal.lookback = 7;
+                    }
+
+                    Family::ZScore => {
+                        cfg.signal.lookback = period;
+                        cfg.signal.threshold = threshold;
+                        cfg.signal.rsi_period = 7;
+                    }
+
+                    _ => unreachable!(),
+                }
+
+                configs.push(cfg);
+            }
+        }
+    }
+
+    Ok(configs)
+}
+
+fn run_one<'a, R>(
+    mut broker: SimBroker<'a>,
     cfg: Config,
     log_enabled: bool,
+    smooth_bank: Option<&'a SmoothBank<'_>>,
     summarize: impl FnOnce(&SimBroker<'_>, &XauScalp) -> R,
 ) -> Result<R, String> {
     let mut ea = XauScalp::new(cfg, None);
 
     ea.init(&broker).map_err(|e| e.to_string())?;
+
+    if let Some(bank) = smooth_bank {
+        let (atr, ema, rsi) = ea.smooth_keys();
+
+        broker.set_smooth_bank(bank, atr, ema, rsi);
+    }
 
     for i in 1..broker.size() {
         if log_enabled {
@@ -382,8 +442,56 @@ fn run(args: Args) -> Result<(), (u8, String)> {
             "Feature preparation: {:.3} ms",
             prep_start.elapsed().as_secs_f64() * 1000.0,
         );
-        let jobs = 256;
-        let configs = vec![cfg.clone(); jobs];
+        let configs = if std::env::var_os("QUANTXAU_GRID").is_some() {
+            make_grid(&cfg).map_err(|e| (3, e))?
+        } else {
+            vec![cfg.clone(); 256]
+        };
+
+        let jobs = configs.len();
+
+        let smooth_mode = std::env::var("QUANTXAU_SMOOTH").unwrap_or_else(|_| "off".to_string());
+
+        let smooth_start = Instant::now();
+
+        let smooth_bank = match smooth_mode.as_str() {
+            "off" => None,
+
+            "scalar" | "simd" => {
+                let features = features
+                    .as_ref()
+                    .ok_or_else(|| (3, "market features are required".to_string()))?;
+
+                let keys = configs.iter().flat_map(|cfg| {
+                    let (atr, ema, rsi) = cfg.signal.smooth_keys();
+
+                    std::iter::once(atr).chain(ema).chain(rsi)
+                });
+
+                Some(
+                    SmoothBank::build(features, keys, smooth_mode == "simd")
+                        .map_err(|e| (3, e.to_string()))?,
+                )
+            }
+
+            _ => {
+                return Err((3, "invalid QUANTXAU_SMOOTH".to_string()));
+            }
+        };
+
+        println!(
+            "Smooth preparation: {:.3} ms",
+            smooth_start.elapsed().as_secs_f64() * 1000.0,
+        );
+
+        if let Some(bank) = smooth_bank.as_ref() {
+            let stats = bank.stats();
+
+            println!("Unique indicators : {}", stats.unique_keys);
+            println!("Scalar series     : {}", stats.scalar_series);
+            println!("SIMD batches      : {}", stats.simd_batches);
+            println!("SIMD series       : {}", stats.simd_series());
+        }
 
         let execute = |bars: &[Bar], cfg: Config| {
             let mut broker = SimBroker::new(bars, sc.clone());
@@ -394,8 +502,14 @@ fn run(args: Args) -> Result<(), (u8, String)> {
                 broker.set_features(features);
             }
 
-            run_one(broker, cfg, false, |broker, _ea| broker.equity())
+            run_one(broker, cfg, false, smooth_bank.as_ref(), |broker, _ea| {
+                broker.equity()
+            })
         };
+
+        if std::env::var_os("QUANTXAU_SMOOTH_ONLY").is_some() {
+            return Ok(());
+        }
 
         // Serial baseline
         let serial_configs = configs.clone();

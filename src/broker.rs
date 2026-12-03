@@ -1,4 +1,5 @@
 use crate::market_features::BarFeatures;
+use crate::smooth_bank::SmoothValues;
 use crate::types::{Bar, Time};
 
 #[derive(Debug, Clone)]
@@ -198,6 +199,10 @@ pub trait Broker {
 
     fn closed_features(&self) -> Option<&[BarFeatures]> {
         None
+    }
+
+    fn closed_smooth(&self) -> SmoothValues {
+        SmoothValues::default()
     }
 }
 

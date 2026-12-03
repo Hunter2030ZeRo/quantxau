@@ -5,6 +5,7 @@ use crate::broker::{
 };
 use crate::log::log_error;
 use crate::market_features::{BarFeatures, MarketFeatures};
+use crate::smooth_bank::{SmoothBank, SmoothCurves, SmoothKey, SmoothValues};
 use crate::types::{Bar, Time};
 
 #[derive(Debug, Clone)]
@@ -102,6 +103,7 @@ pub struct SimBroker<'a> {
     curve: Vec<(Time, f64)>,
     record_curve: bool,
     features: Option<&'a [BarFeatures]>,
+    smooth: SmoothCurves<'a>,
 }
 
 impl<'a> SimBroker<'a> {
@@ -136,6 +138,7 @@ impl<'a> SimBroker<'a> {
             curve: Vec::new(),
             record_curve: true,
             features: None,
+            smooth: SmoothCurves::default(),
         };
 
         if !broker.bars.is_empty() {
@@ -464,6 +467,21 @@ impl<'a> SimBroker<'a> {
 
         self.mark(self.now);
     }
+
+    pub fn set_smooth_bank(
+        &mut self,
+        bank: &'a SmoothBank<'_>,
+        atr: SmoothKey,
+        ema: Option<SmoothKey>,
+        rsi: Option<SmoothKey>,
+    ) {
+        assert!(
+            std::ptr::eq(self.bars, bank.bars()),
+            "smooth bank belongs to another dataset"
+        );
+
+        self.smooth = bank.select(atr, ema, rsi);
+    }
 }
 
 impl Broker for SimBroker<'_> {
@@ -723,6 +741,13 @@ impl Broker for SimBroker<'_> {
 
     fn closed_history(&self) -> Option<&[Bar]> {
         Some(&self.bars[..self.cur])
+    }
+
+    fn closed_smooth(&self) -> SmoothValues {
+        match self.cur.checked_sub(1) {
+            Some(i) => self.smooth.at(i),
+            None => SmoothValues::default(),
+        }
     }
 }
 

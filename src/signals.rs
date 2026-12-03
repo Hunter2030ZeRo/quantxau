@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use crate::clock::{Clock, day_number, format_time, minute_of_day};
 use crate::log::log_warn;
 use crate::market_features::BarFeatures;
+use crate::smooth_bank::{SmoothKey, SmoothKind, SmoothValues};
 use crate::types::{Bar, Family, Mode, Time};
 
 #[derive(Debug)]
@@ -633,6 +634,47 @@ impl Default for SignalConfig {
     }
 }
 
+impl SignalConfig {
+    pub fn required_bars(&self) -> i32 {
+        1600_i32
+            .max(self.atr_period * 20)
+            .max(self.lookback * 20)
+            .max(self.rsi_period * 40)
+    }
+
+    pub fn smooth_keys(&self) -> (SmoothKey, Option<SmoothKey>, Option<SmoothKey>) {
+        let width = self.required_bars() as usize;
+
+        let atr = SmoothKey {
+            kind: SmoothKind::Atr,
+            width,
+            period: self.atr_period,
+        };
+
+        let ema = if self.family == Family::ZScore {
+            Some(SmoothKey {
+                kind: SmoothKind::Ema,
+                width,
+                period: self.lookback,
+            })
+        } else {
+            None
+        };
+
+        let rsi = if self.family == Family::Rsi {
+            Some(SmoothKey {
+                kind: SmoothKind::Rsi,
+                width,
+                period: self.rsi_period,
+            })
+        } else {
+            None
+        };
+
+        (atr, ema, rsi)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SignalEngine {
     cfg: SignalConfig,
@@ -679,10 +721,7 @@ impl SignalEngine {
     }
 
     pub fn required_bars(&self) -> i32 {
-        (self.cfg.atr_period * 20)
-            .max(1600)
-            .max(self.cfg.lookback * 20)
-            .max(self.cfg.rsi_period * 40)
+        self.cfg.required_bars()
     }
 
     pub fn last_atr(&self) -> f64 {
@@ -1135,6 +1174,16 @@ impl SignalEngine {
         features: Option<&[BarFeatures]>,
         clock: &Clock,
     ) -> bool {
+        self.load_history_prepared(history, features, SmoothValues::default(), clock)
+    }
+
+    pub(crate) fn load_history_prepared(
+        &mut self,
+        history: &[Bar],
+        features: Option<&[BarFeatures]>,
+        smooth: SmoothValues,
+        clock: &Clock,
+    ) -> bool {
         let features = features.filter(|f| f.len() == history.len());
 
         let width = self.required_bars() as usize;
@@ -1150,17 +1199,31 @@ impl SignalEngine {
             return self.load(window, clock);
         }
 
-        let Some(atr) = AtrWindow::update(
-            self.atr_window.take(),
-            history,
-            width,
-            self.cfg.atr_period,
-            features,
-        ) else {
-            return self.load(window, clock);
-        };
+        let (atr_key, ema_key, rsi_key) = self.smooth_keys();
 
-        let a = atr.value;
+        let a = if let Some((_, value)) = smooth
+            .atr
+            .filter(|(k, v)| *k == atr_key && v.is_finite() && *v >= 0.0)
+        {
+            self.atr_window = None;
+            value
+        } else {
+            let Some(atr) = AtrWindow::update(
+                self.atr_window.take(),
+                history,
+                width,
+                self.cfg.atr_period,
+                features,
+            ) else {
+                return self.load(window, clock);
+            };
+
+            let value = atr.value;
+
+            self.atr_window = Some(atr);
+
+            value
+        };
         let last = &window[window.len() - 1];
         let last_utc = clock.server_to_utc(last.time);
 
@@ -1173,26 +1236,35 @@ impl SignalEngine {
                         return self.load(window, clock);
                     }
 
-                    let mut state = self
-                        .rsi_window
-                        .take()
-                        .filter(|s| s.width == width && s.end <= end && end - s.rebased_at < width);
+                    let value = if let Some((_, value)) = smooth.rsi.filter(|(k, v)| {
+                        Some(*k) == rsi_key && v.is_finite() && (0.0..=100.0).contains(v)
+                    }) {
+                        self.rsi_window = None;
 
-                    if let Some(s) = state.as_mut() {
-                        if !s.advance(history, features) {
-                            state = None;
+                        value
+                    } else {
+                        let mut state = self.rsi_window.take().filter(|s| {
+                            s.width == width && s.end <= end && end - s.rebased_at < width
+                        });
+
+                        if let Some(s) = state.as_mut() {
+                            if !s.advance(history, features) {
+                                state = None;
+                            }
                         }
-                    }
 
-                    let Some(state) =
-                        state.or_else(|| RsiWindow::rebuild(history, width, &self.cfg, features))
-                    else {
-                        return self.load(window, clock);
+                        let Some(state) = state
+                            .or_else(|| RsiWindow::rebuild(history, width, &self.cfg, features))
+                        else {
+                            return self.load(window, clock);
+                        };
+
+                        let value = state.value();
+
+                        self.rsi_window = Some(state);
+
+                        value
                     };
-
-                    let value = state.value();
-
-                    self.rsi_window = Some(state);
 
                     let dir = if value > 100.0 - self.cfg.rsi_low {
                         1
@@ -1206,19 +1278,33 @@ impl SignalEngine {
                 }
 
                 Family::ZScore => {
-                    let Some(ema) = EmaWindow::update(
-                        self.ema_window.take(),
-                        history,
-                        width,
-                        self.cfg.lookback,
-                        features,
-                    ) else {
-                        return self.load(window, clock);
+                    let key = ema_key.expect("ZScore requires EMA");
+
+                    let ema_value = if let Some((_, value)) = smooth
+                        .ema
+                        .filter(|(k, v)| *k == key && v.is_finite() && *v >= 0.0)
+                    {
+                        self.ema_window = None;
+                        value
+                    } else {
+                        let Some(ema) = EmaWindow::update(
+                            self.ema_window.take(),
+                            history,
+                            width,
+                            self.cfg.lookback,
+                            features,
+                        ) else {
+                            return self.load(window, clock);
+                        };
+
+                        let value = ema.value;
+
+                        self.ema_window = Some(ema);
+
+                        value
                     };
 
-                    let value = (last.close - ema.value) / a;
-
-                    self.ema_window = Some(ema);
+                    let value = (last.close - ema_value) / a;
 
                     (self.cross(value), value)
                 }
@@ -1328,7 +1414,6 @@ impl SignalEngine {
         self.atr = a;
         self.n = window.len();
 
-        self.atr_window = Some(atr);
         self.cached_raw = Some(raw);
 
         true
@@ -1363,6 +1448,10 @@ impl SignalEngine {
         }
 
         count
+    }
+
+    pub(crate) fn smooth_keys(&self) -> (SmoothKey, Option<SmoothKey>, Option<SmoothKey>) {
+        self.cfg.smooth_keys()
     }
 }
 
@@ -1578,11 +1667,15 @@ impl RsiWindow {
     }
 
     fn value(&self) -> f64 {
-        if self.loss == 0.0 {
-            if self.gain == 0.0 { 50.0 } else { 100.0 }
-        } else {
-            100.0 - 100.0 / (1.0 + self.gain / self.loss)
-        }
+        rsi_from_averages(self.gain, self.loss)
+    }
+}
+
+pub(crate) fn rsi_from_averages(gain: f64, loss: f64) -> f64 {
+    if loss <= 0.0 {
+        if gain == 0.0 { 50.0 } else { 100.0 }
+    } else {
+        100.0 - 100.0 / (1.0 + gain / loss)
     }
 }
 
@@ -2078,6 +2171,206 @@ mod tests {
                     expected_streak,
                     "streak: width={width}, end={end}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn smooth_bank_matches_reference() {
+        use crate::data::synthetic_bars;
+        use crate::market_features::MarketFeatures;
+        use crate::smooth_bank::SmoothBank;
+
+        let bars = synthetic_bars(4, 42, 2000.0);
+
+        let features = MarketFeatures::build(&bars, false).unwrap();
+
+        let keys: Vec<_> = [SmoothKind::Atr, SmoothKind::Ema, SmoothKind::Rsi]
+            .into_iter()
+            .flat_map(|kind| {
+                [7, 14, 30, 60].map(|period| SmoothKey {
+                    kind,
+                    width: 300,
+                    period,
+                })
+            })
+            .collect();
+
+        let scalar = SmoothBank::build(&features, keys.iter().copied(), false).unwrap();
+
+        assert_eq!(scalar.stats().unique_keys, 12);
+        assert_eq!(scalar.stats().scalar_series, 12);
+        assert_eq!(scalar.stats().simd_batches, 0);
+        assert_eq!(scalar.stats().simd_series(), 0);
+
+        #[cfg(feature = "portable-simd")]
+        let simd = SmoothBank::build(&features, keys.iter().copied(), true).unwrap();
+
+        #[cfg(feature = "portable-simd")]
+        {
+            assert_eq!(simd.stats().unique_keys, 12);
+            assert_eq!(simd.stats().scalar_series, 0);
+            assert_eq!(simd.stats().simd_batches, 3);
+            assert_eq!(simd.stats().simd_series(), 12);
+        }
+
+        for key in keys {
+            let series = scalar.series(key).unwrap();
+
+            #[cfg(feature = "portable-simd")]
+            {
+                let vectorized = simd.series(key).unwrap();
+
+                assert_eq!(series.len(), vectorized.len());
+
+                for (i, (&s, &v)) in series.iter().zip(vectorized).enumerate() {
+                    let error = (s - v).abs();
+
+                    assert!(
+                        s.is_finite() && v.is_finite() && error <= 1e-12,
+                        "{key:?}, index={i}, scalar={s}, simd={v}, error={error:.16e}",
+                    )
+                }
+            }
+
+            for end in (2..=bars.len()).step_by(7) {
+                let history = &bars[..end];
+
+                let f = Some(&features.values()[..end]);
+
+                let expected = match key.kind {
+                    SmoothKind::Atr => {
+                        AtrWindow::rebuild(history, key.width, key.period, f)
+                            .unwrap()
+                            .value
+                    }
+
+                    SmoothKind::Ema => {
+                        EmaWindow::rebuild(history, key.width, key.period, f)
+                            .unwrap()
+                            .value
+                    }
+
+                    SmoothKind::Rsi => {
+                        if end <= key.period as usize + 1 {
+                            continue;
+                        }
+
+                        let cfg = SignalConfig {
+                            rsi_period: key.period,
+                            ..Default::default()
+                        };
+
+                        RsiWindow::rebuild(history, key.width, &cfg, f)
+                            .unwrap()
+                            .value()
+                    }
+                };
+
+                let actual = series[end - 1];
+
+                assert!(
+                    (expected - actual).abs() < 1e-8,
+                    "{key:?}, end={end}: \
+                     {expected} != {actual}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn precomputation_path_matches_entire_strategy() {
+        use crate::data::synthetic_bars;
+        use crate::smooth_bank::SmoothBank;
+
+        let bars = synthetic_bars(4, 42, 2000.0);
+        let features = MarketFeatures::build(&bars, cfg!(feature = "portable-simd")).unwrap();
+        let clock = Clock::default();
+
+        let families = [
+            Family::Breakout,
+            Family::ZScore,
+            Family::Impulse,
+            Family::Rsi,
+            Family::Streak,
+            Family::Orb,
+            Family::Vwap,
+            Family::Momentum,
+            Family::Hour,
+        ];
+
+        for family in families {
+            let cfg = SignalConfig {
+                family,
+                ..Default::default()
+            };
+
+            let mut reference = SignalEngine::default();
+            let mut optimized = SignalEngine::default();
+
+            reference.configure(&cfg);
+            optimized.configure(&cfg);
+
+            let (atr, ema, rsi) = optimized.smooth_keys();
+
+            let bank = SmoothBank::build(
+                &features,
+                std::iter::once(atr).chain(ema).chain(rsi),
+                cfg!(feature = "portable-simd"),
+            )
+            .unwrap();
+
+            let curves = bank.select(atr, ema, rsi);
+
+            let width = reference.required_bars() as usize;
+
+            for end in (300..=bars.len()).step_by(7) {
+                let start = end.saturating_sub(width);
+
+                assert!(reference.load(&bars[start..end], &clock,));
+
+                assert!(optimized.load_history_prepared(
+                    &bars[..end],
+                    Some(&features.values()[..end]),
+                    curves.at(end - 1),
+                    &clock,
+                ));
+
+                let (rd, rv) = reference.direction();
+                let (od, ov) = optimized.direction();
+
+                if family == Family::Vwap && rd != od {
+                    dbg!(
+                        end,
+                        rd,
+                        od,
+                        rv,
+                        ov,
+                        reference.last_atr(),
+                        optimized.last_atr(),
+                        reference.last_close(),
+                        optimized.last_close(),
+                        reference.session_vwap(),
+                        reference.cfg.threshold,
+                        &optimized.session_window,
+                    );
+                }
+
+                assert_eq!(rd, od, "{family:?}: direction at {end}");
+
+                assert!(
+                    (rv - ov).abs() < 1e-8,
+                    "{family:?}: value at {end}: {rv} != {ov}"
+                );
+
+                assert!(
+                    (reference.last_atr() - optimized.last_atr()).abs() < 1e-9,
+                    "{family:?}: ATR at {end}"
+                );
+
+                assert_eq!(reference.last_close(), optimized.last_close(),);
+
+                assert_eq!(reference.last_utc(), optimized.last_utc(),);
             }
         }
     }

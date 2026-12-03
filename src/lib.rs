@@ -12,5 +12,6 @@ pub mod news;
 pub mod risk;
 pub mod signals;
 pub mod sim_broker;
+pub mod smooth_bank;
 pub mod strategy;
 pub mod types;
